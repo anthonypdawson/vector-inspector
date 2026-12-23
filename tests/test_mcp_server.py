@@ -10,6 +10,7 @@ Qt-free venv run these with ``pytest --noconftest``.
 """
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 
@@ -529,7 +530,7 @@ def test_telemetry_disabled_by_server_construction(mcp_server):
 
 import os
 
-from vector_inspector.mcp.profiles import GuiProfiles
+from vector_inspector.mcp.profiles import GuiProfiles, McpConnections
 
 
 def _write_profiles(path, profiles):
@@ -542,6 +543,18 @@ def _profile_server(tmp_path, profiles, launch_specs=None):
     _write_profiles(profiles_path, profiles)
     configs = parse_connection_specs(launch_specs or [])
     return create_server(configs, profiles=GuiProfiles(profiles_path)), profiles_path
+
+
+def _mcp_server(tmp_path, profiles=None, launch_specs=None, mcp_entries=None):
+    """Build a server with GUI profiles and an MCP connections file in tmp_path."""
+    profiles_path = tmp_path / "profiles.json"
+    _write_profiles(profiles_path, profiles or [])
+    mcp_path = tmp_path / "mcp-connections.json"
+    if mcp_entries is not None:
+        mcp_path.write_text(json.dumps({"connections": mcp_entries}), encoding="utf-8")
+    configs = parse_connection_specs(launch_specs or [])
+    server = create_server(configs, profiles=GuiProfiles(profiles_path), mcp_connections=McpConnections(mcp_path))
+    return server, profiles_path, mcp_path
 
 
 def _chroma_profile(tmp_path, name="local"):
@@ -605,3 +618,701 @@ def test_launch_spec_wins_on_name_conflict(tmp_path):
             "connected": False,
         }
     ]
+
+
+# --- vi_create_connection ---------------------------------------------------
+
+
+def _connection_names(server):
+    return [c["name"] for c in call_json(server, "vi_list_connections", {})["connections"]]
+
+
+def test_create_connection_session_only_and_usable(tmp_path):
+    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "newdb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "newdb")},
+            "save_to": "session",
+        },
+    )
+    assert payload["connection"] == "newdb"
+    assert payload["connected"] is True
+    assert payload["persisted"] is False
+    assert payload["store"] == "session"
+    assert payload["profile_id"] is None
+    # Nothing written to either file.
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+    assert not mcp_path.exists()
+    # Usable by the existing tools in the same session.
+    call_json(
+        server,
+        "vi_create_collection",
+        {"connection": "newdb", "collection": "docs", "vector_size": DIM},
+    )
+    call_json(
+        server,
+        "vi_add_items",
+        {
+            "connection": "newdb",
+            "collection": "docs",
+            "documents": DOCS,
+            "ids": IDS,
+            "embeddings": VECTORS,
+        },
+    )
+    listed = call_json(server, "vi_list_collections", {"connection": "newdb"})
+    assert listed["collections"] == ["docs"]
+    found = call_json(
+        server,
+        "vi_search",
+        {"connection": "newdb", "collection": "docs", "query_embeddings": [VECTORS[0]], "n_results": 1},
+    )
+    assert found["results"]
+
+
+def test_create_connection_rejects_unknown_provider(tmp_path):
+    server, _ = _profile_server(tmp_path, [])
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {"name": "x", "provider": "nosuchdb", "config": {}},
+    )
+    assert "Unknown provider" in err
+    assert "x" not in _connection_names(server)
+
+
+def test_create_connection_rejects_duplicate_and_secret_in_config(tmp_path):
+    server, _ = _profile_server(
+        tmp_path,
+        [_chroma_profile(tmp_path, "gui-local")],
+        launch_specs=[f"cli@chromadb?type=persistent&path={tmp_path / 'cli'}"],
+    )
+    cfg = {"type": "persistent", "path": str(tmp_path / "other")}
+    for taken in ("gui-local", "cli"):
+        err = call_error(
+            server,
+            "vi_create_connection",
+            {"name": taken, "provider": "chromadb", "config": cfg},
+        )
+        assert "already exists" in err
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {"name": "sneaky", "provider": "pinecone", "config": {"api_key": "literal-secret"}},
+    )
+    assert "credentials" in err
+    assert "sneaky" not in _connection_names(server)
+
+
+def test_create_connection_invalid_config_rolls_back(tmp_path):
+    server, _ = _profile_server(tmp_path, [])
+    # pgvector without a connection type is rejected by ProviderFactory.
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {"name": "badpg", "provider": "pgvector", "config": {}},
+    )
+    assert "badpg" in err
+    assert "badpg" not in _connection_names(server)
+
+
+def test_create_connection_default_persists_to_mcp_file(tmp_path):
+    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "defdb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "defdb")},
+        },
+    )
+    assert payload["persisted"] is True
+    assert payload["store"] == "mcp-connections"
+    data = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert [e["name"] for e in data["connections"]] == ["defdb"]
+    # GUI profiles file untouched.
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+    by_name = {c["name"]: c for c in call_json(server, "vi_list_connections", {})["connections"]}
+    assert by_name["defdb"]["source"] == "mcp"
+
+
+def test_create_connection_persist_writes_mcp_entry(tmp_path):
+    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "saveddb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "saveddb")},
+            "save_to": "mcp",
+        },
+    )
+    assert payload["persisted"] is True
+    data = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert len(data["connections"]) == 1
+    entry = data["connections"][0]
+    assert entry["id"] == payload["profile_id"]
+    assert entry["name"] == "saveddb"
+    assert entry["provider"] == "chromadb"
+    assert entry["config"] == {"type": "persistent", "path": str(tmp_path / "saveddb")}
+    assert entry["credential_fields"] == []
+    assert entry["secret_env"] == {}
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+
+    # A fresh server over the same files sees and can use the connection.
+    server2 = create_server(
+        parse_connection_specs([]),
+        profiles=GuiProfiles(profiles_path),
+        mcp_connections=McpConnections(mcp_path),
+    )
+    assert "saveddb" in _connection_names(server2)
+    assert call_json(server2, "vi_connect", {"connection": "saveddb"})["connected"] is True
+
+
+def test_create_connection_persist_stores_secret_only_in_keychain(tmp_path, monkeypatch):
+    stored = {}
+
+    def fake_write(profile_id, credentials):
+        stored[profile_id] = dict(credentials)
+        return True
+
+    monkeypatch.setattr("vector_inspector.mcp.server.write_keychain_credentials", fake_write)
+    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    text, err, is_error = call(
+        server,
+        "vi_create_connection",
+        {
+            "name": "tokendb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "tokendb")},
+            "credentials": {"token": "tok-secret-123"},
+            "save_to": "mcp",
+        },
+    )
+    assert not is_error, err
+    assert "tok-secret-123" not in text
+    assert stored == {json.loads(text)["profile_id"]: {"token": "tok-secret-123"}}
+    file_text = mcp_path.read_text(encoding="utf-8")
+    assert "tok-secret-123" not in file_text
+    entry = json.loads(file_text)["connections"][0]
+    assert entry["credential_fields"] == ["token"]
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+
+
+def test_create_connection_persist_keychain_failure_saves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "vector_inspector.mcp.server.write_keychain_credentials",
+        lambda profile_id, credentials: False,
+    )
+    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {
+            "name": "unsaved",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "unsaved")},
+            "credentials": {"token": "tok-secret-123"},
+            "save_to": "mcp",
+        },
+    )
+    assert "keychain" in err
+    assert "tok-secret-123" not in err
+    assert not mcp_path.exists()
+    assert "unsaved" not in _connection_names(server)
+
+
+def test_create_connection_persist_without_mcp_source(tmp_path):
+    server = create_server(parse_connection_specs([]))
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {
+            "name": "nowhere",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "nowhere")},
+        },
+    )
+    assert "MCP connections source" in err
+    assert "nowhere" not in _connection_names(server)
+    # GUI target likewise refuses without a GUI profiles source.
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {
+            "name": "nowhere",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "nowhere")},
+            "save_to": "gui",
+        },
+    )
+    assert "GUI profiles source" in err
+    assert "nowhere" not in _connection_names(server)
+    # Session-only still works without any source.
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "nowhere",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "nowhere")},
+            "save_to": "session",
+        },
+    )
+    assert payload["persisted"] is False
+
+
+def test_create_connection_save_to_gui_writes_profiles_file(tmp_path, monkeypatch):
+    stored = {}
+
+    def fake_write(profile_id, credentials):
+        stored[profile_id] = dict(credentials)
+        return True
+
+    monkeypatch.setattr("vector_inspector.mcp.server.write_keychain_credentials", fake_write)
+    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "guidb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "guidb")},
+            "save_to": "gui",
+        },
+    )
+    assert payload["persisted"] is True
+    assert payload["store"] == "profiles"
+    entry = json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"][0]
+    assert entry["id"] == payload["profile_id"]
+    assert entry["name"] == "guidb"
+    assert entry["credential_fields"] == []
+    assert "secret_env" not in entry
+    assert not mcp_path.exists()
+    by_name = {c["name"]: c for c in call_json(server, "vi_list_connections", {})["connections"]}
+    assert by_name["guidb"]["source"] == "profile"
+
+    # A fresh server over the GUI file alone sees and can use it.
+    server2 = create_server(parse_connection_specs([]), profiles=GuiProfiles(profiles_path))
+    assert "guidb" in _connection_names(server2)
+    assert call_json(server2, "vi_connect", {"connection": "guidb"})["connected"] is True
+
+    # Credential values go to the keychain only, never the GUI file.
+    text, err, is_error = call(
+        server,
+        "vi_create_connection",
+        {
+            "name": "tokengui",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "tokengui")},
+            "credentials": {"token": "tok-secret-123"},
+            "save_to": "gui",
+        },
+    )
+    assert not is_error, err
+    assert "tok-secret-123" not in text
+    assert stored == {json.loads(text)["profile_id"]: {"token": "tok-secret-123"}}
+    file_text = profiles_path.read_text(encoding="utf-8")
+    assert "tok-secret-123" not in file_text
+    assert json.loads(file_text)["profiles"][1]["credential_fields"] == ["token"]
+
+
+def test_create_connection_rejects_unknown_save_to(tmp_path):
+    server, _, _ = _mcp_server(tmp_path, [])
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {
+            "name": "x",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "x")},
+            "save_to": "bogus",
+        },
+    )
+    assert "save_to" in err
+    assert "x" not in _connection_names(server)
+
+
+def test_mcp_entry_wins_over_profile_and_launch_wins_over_mcp(tmp_path):
+    mcp_entry = {
+        "id": "id-mcp",
+        "name": "same",
+        "provider": "chromadb",
+        "config": {"type": "persistent", "path": str(tmp_path / "mcp-path")},
+        "credential_fields": [],
+        "secret_env": {},
+    }
+    server, _, _ = _mcp_server(tmp_path, [_chroma_profile(tmp_path, "same")], mcp_entries=[mcp_entry])
+    by_name = {c["name"]: c for c in call_json(server, "vi_list_connections", {})["connections"]}
+    assert by_name["same"]["source"] == "mcp"
+
+    server2, _, _ = _mcp_server(
+        tmp_path,
+        [_chroma_profile(tmp_path, "same")],
+        launch_specs=[f"same@chromadb?type=persistent&path={tmp_path / 'cli-path'}"],
+        mcp_entries=[mcp_entry],
+    )
+    by_name2 = {c["name"]: c for c in call_json(server2, "vi_list_connections", {})["connections"]}
+    assert by_name2["same"]["source"] == "launch"
+
+
+def test_create_tools_blocked_read_only(read_only_server):
+    err = call_error(
+        read_only_server,
+        "vi_create_connection",
+        {"name": "ro", "provider": "chromadb", "config": {"type": "persistent", "path": "./x"}},
+    )
+    assert "read-only" in err
+    err = call_error(
+        read_only_server,
+        "vi_create_database",
+        {"connection": "chroma", "path": "./somewhere-new"},
+    )
+    assert "read-only" in err
+
+
+# --- vi_create_database -----------------------------------------------------
+
+
+def test_create_database_embedded_creates_at_path(mcp_server, tmp_path):
+    new_path = tmp_path / "brand-new-lance"
+    payload = call_json(
+        mcp_server,
+        "vi_create_database",
+        {"connection": "lance", "path": str(new_path)},
+    )
+    assert payload["created"] is True
+    assert payload["provider"] == "lancedb"
+    assert payload["path"] == str(new_path)
+    assert new_path.exists()
+
+
+def test_create_database_embedded_needs_path(mcp_server):
+    err = call_error(mcp_server, "vi_create_database", {"connection": "lance"})
+    assert "path" in err
+
+
+def test_create_database_server_backed_via_create_semantics(tmp_path):
+    pytest.importorskip("qdrant")
+    server, _ = _profile_server(tmp_path, [])
+    call_json(
+        server,
+        "vi_create_connection",
+        {"name": "qmem", "provider": "qdrant", "config": {}},
+    )
+    err = call_error(server, "vi_create_database", {"connection": "qmem"})
+    assert "name" in err
+    err = call_error(server, "vi_create_database", {"connection": "qmem", "name": "things"})
+    assert "vector_size" in err
+    payload = call_json(
+        server,
+        "vi_create_database",
+        {"connection": "qmem", "name": "things", "vector_size": DIM},
+    )
+    assert payload["created"] is True
+    assert payload["name"] == "things"
+    listed = call_json(server, "vi_list_collections", {"connection": "qmem"})
+    assert "things" in listed["collections"]
+
+
+# --- vi_ingest_files ----------------------------------------------------------
+
+
+def _ingest_server(tmp_path, collection="docs"):
+    # 384 dims: ingest embeds server-side with the default model.
+    configs = parse_connection_specs([f"lance@lancedb?path={tmp_path / 'db'}"])
+    server = create_server(configs)
+    call_json(
+        server,
+        "vi_create_collection",
+        {"connection": "lance", "collection": collection, "vector_size": 384},
+    )
+    return server
+
+
+def _ingest_tree(tmp_path):
+    root = tmp_path / "tree"
+    (root / "sub").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / "a.md").write_text("alpha content secret-word-xyz", encoding="utf-8")
+    (root / "sub" / "b.txt").write_text("beta content", encoding="utf-8")
+    (root / "bin.dat").write_bytes(b"\x00\x01\x02not text")
+    (root / "empty.txt").write_text("", encoding="utf-8")
+    (root / ".git" / "inside.txt").write_text("must never be ingested", encoding="utf-8")
+    return root
+
+
+def test_ingest_directory_skips_binary_empty_and_git(tmp_path):
+    server = _ingest_server(tmp_path)
+    root = _ingest_tree(tmp_path)
+    text, err, is_error = call(
+        server,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs", "paths": [str(root)]},
+    )
+    assert not is_error, err
+    payload = json.loads(text)
+    assert payload["added"] == 2
+    assert payload["files"] == 2
+    assert payload["skipped_binary"] == 1
+    assert payload["skipped_empty"] == 1
+    assert payload["failed_count"] == 0
+    # File contents never echo back in the result.
+    assert "secret-word-xyz" not in text
+    assert "must never be ingested" not in text
+    # Deterministic GUI-style ids: <md5>-<chunk_index>.
+    a_id = f"{hashlib.md5((root / 'a.md').read_bytes()).hexdigest()}-0"
+    got = call_json(
+        server,
+        "vi_get_items",
+        {"connection": "lance", "collection": "docs", "ids": [a_id]},
+    )
+    items_json = json.dumps(got["items"])
+    assert "alpha content" in items_json
+    assert "file_path" in items_json
+
+
+def test_ingest_include_exclude_patterns(tmp_path):
+    server = _ingest_server(tmp_path, collection="docs2")
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "a.md").write_text("md one", encoding="utf-8")
+    (root / "b.py").write_text("py code", encoding="utf-8")
+    (root / "c.md").write_text("md two", encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {
+            "connection": "lance",
+            "collection": "docs2",
+            "paths": [str(root)],
+            "include": ["*.md"],
+            "exclude": ["c.md"],
+        },
+    )
+    assert payload["added"] == 1
+    assert payload["skipped_excluded"] == 2
+
+
+def test_ingest_chunking(tmp_path):
+    server = _ingest_server(tmp_path, collection="docs3")
+    long_file = tmp_path / "long.txt"
+    long_file.write_text("0123456789" * 5, encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {
+            "connection": "lance",
+            "collection": "docs3",
+            "paths": [str(long_file)],
+            "chunk_chars": 10,
+        },
+    )
+    assert payload["added"] == 5
+    assert payload["files"] == 1
+    chunk_id = f"{hashlib.md5(long_file.read_bytes()).hexdigest()}-2"
+    got = call_json(
+        server,
+        "vi_get_items",
+        {"connection": "lance", "collection": "docs3", "ids": [chunk_id]},
+    )
+    assert "0123456789" in json.dumps(got["items"])
+
+
+def test_ingest_chunks_paragraphs_by_default(tmp_path):
+    server = _ingest_server(tmp_path, collection="docs5")
+    para_file = tmp_path / "paras.txt"
+    para_file.write_text("first para text\n\nsecond para text", encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs5", "paths": [str(para_file)]},
+    )
+    # Default chunking splits on blank lines like the GUI service.
+    assert payload["added"] == 2
+    assert payload["files"] == 1
+    assert payload["truncated"] == 0
+    file_hash = hashlib.md5(para_file.read_bytes()).hexdigest()
+    got = call_json(
+        server,
+        "vi_get_items",
+        {
+            "connection": "lance",
+            "collection": "docs5",
+            "ids": [f"{file_hash}-0", f"{file_hash}-1"],
+        },
+    )
+    items_json = json.dumps(got["items"])
+    assert "first para text" in items_json
+    assert "second para text" in items_json
+    assert '"chunk_total": 2' in items_json
+
+
+def test_ingest_dedup_skips_complete_and_overwrite_readds(tmp_path):
+    server = _ingest_server(tmp_path, collection="docs6")
+    target = tmp_path / "a.txt"
+    target.write_text("hello dedup world", encoding="utf-8")
+    args = {"connection": "lance", "collection": "docs6", "paths": [str(target)]}
+
+    first = call_json(server, "vi_ingest_files", args)
+    assert first["added"] == 1
+    assert first["skipped_duplicate"] == 0
+
+    second = call_json(server, "vi_ingest_files", args)
+    assert second["added"] == 0
+    assert second["skipped_duplicate"] == 1
+    info = call_json(server, "vi_collection_info", {"connection": "lance", "collection": "docs6"})
+    assert info["count"] == 1
+
+    third = call_json(server, "vi_ingest_files", {**args, "overwrite": True})
+    assert third["added"] == 1
+    info = call_json(server, "vi_collection_info", {"connection": "lance", "collection": "docs6"})
+    assert info["count"] == 1
+
+
+def test_ingest_edited_file_replaces_stale_chunks(tmp_path):
+    server = _ingest_server(tmp_path, collection="docs7")
+    target = tmp_path / "changing.txt"
+    target.write_text("version one text", encoding="utf-8")
+    call_json(
+        server,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs7", "paths": [str(target)]},
+    )
+    old_hash = hashlib.md5(target.read_bytes()).hexdigest()
+    target.write_text("version two different text", encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs7", "paths": [str(target)]},
+    )
+    assert payload["added"] == 1
+    info = call_json(server, "vi_collection_info", {"connection": "lance", "collection": "docs7"})
+    assert info["count"] == 1
+    old = call_json(
+        server,
+        "vi_get_items",
+        {"connection": "lance", "collection": "docs7", "ids": [f"{old_hash}-0"]},
+    )
+    assert "version one" not in json.dumps(old["items"])
+
+
+def test_ingest_html_extraction(tmp_path):
+    server = _ingest_server(tmp_path, collection="docs8")
+    page = tmp_path / "page.html"
+    page.write_text("<p>hello <b>extracted</b> world</p>", encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs8", "paths": [str(page)]},
+    )
+    assert payload["added"] == 1
+    chunk_id = f"{hashlib.md5(page.read_bytes()).hexdigest()}-0"
+    got = call_json(
+        server,
+        "vi_get_items",
+        {"connection": "lance", "collection": "docs8", "ids": [chunk_id]},
+    )
+    items_json = json.dumps(got["items"])
+    assert "hello" in items_json and "extracted" in items_json
+    assert "<p>" not in items_json
+
+
+def test_ingest_docx_extraction(tmp_path):
+    docx = pytest.importorskip("docx")
+    server = _ingest_server(tmp_path, collection="docs9")
+    target = tmp_path / "note.docx"
+    document = docx.Document()
+    document.add_paragraph("docx hello world")
+    document.save(str(target))
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs9", "paths": [str(target)]},
+    )
+    assert payload["added"] == 1
+    chunk_id = f"{hashlib.md5(target.read_bytes()).hexdigest()}-0"
+    got = call_json(
+        server,
+        "vi_get_items",
+        {"connection": "lance", "collection": "docs9", "ids": [chunk_id]},
+    )
+    assert "docx hello world" in json.dumps(got["items"])
+
+
+def test_ingest_git_tracked_only(tmp_path):
+    import subprocess
+
+    server = _ingest_server(tmp_path, collection="docs4")
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / "tracked.txt").write_text("tracked content", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+    (root / "untracked.txt").write_text("untracked content", encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {
+            "connection": "lance",
+            "collection": "docs4",
+            "paths": [str(root)],
+            "git_tracked_only": True,
+        },
+    )
+    assert payload["added"] == 1
+    assert payload["files"] == 1
+
+
+def test_ingest_missing_path_reported_not_fatal(tmp_path):
+    server = _ingest_server(tmp_path)
+    present = tmp_path / "present.txt"
+    present.write_text("here", encoding="utf-8")
+    payload = call_json(
+        server,
+        "vi_ingest_files",
+        {
+            "connection": "lance",
+            "collection": "docs",
+            "paths": [str(tmp_path / "nope.txt"), str(present)],
+        },
+    )
+    assert payload["added"] == 1
+    assert payload["failed_count"] == 1
+    assert payload["failed"][0]["path"].endswith("nope.txt")
+    assert payload["failed"][0]["error"] == "not found"
+
+
+def test_registry_sets_profile_name_on_connection(tmp_path):
+    """Connections carry profile_name so per-collection embedding settings resolve."""
+    from vector_inspector.mcp.server import ConnectionRegistry
+
+    configs = parse_connection_specs([f"lance@lancedb?path={tmp_path / 'db'}"])
+    registry = ConnectionRegistry(configs)
+    conn = registry.get("lance")
+    assert conn.profile_name == "lance"
+    registry.close_all()
+
+
+def test_ingest_needs_paths_and_blocked_read_only(read_only_server, tmp_path):
+    writable = _ingest_server(tmp_path)
+    err = call_error(
+        writable,
+        "vi_ingest_files",
+        {"connection": "lance", "collection": "docs", "paths": []},
+    )
+    assert "at least one path" in err
+    some_file = tmp_path / "f.txt"
+    some_file.write_text("data", encoding="utf-8")
+    err = call_error(
+        read_only_server,
+        "vi_ingest_files",
+        {"connection": "chroma", "collection": "docs", "paths": [str(some_file)]},
+    )
+    assert "read-only" in err
