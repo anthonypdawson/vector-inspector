@@ -67,6 +67,8 @@ def test_provider_layer_and_mcp_server_import_without_pyside6():
         "vi_connect",
         "vi_connection_info",
         "vi_create_collection",
+        "vi_create_connection",
+        "vi_create_database",
         "vi_delete_collection",
         "vi_delete_items",
         "vi_get_items",

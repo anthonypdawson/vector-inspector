@@ -60,8 +60,10 @@ pg@pgvector?type=http&host=localhost&port=5432&database=vdb&user=postgres&passwo
 Secrets are never written in a spec. A value of the form
 `env:VARNAME` is resolved from the process environment at connect
 time; a literal secret in a spec is refused outright (it would leak
-into `ps` output and shell history). The server never writes
-credentials anywhere.
+into `ps` output and shell history). The server does not persist
+credentials anywhere unless a caller explicitly saves a connection
+with `vi_create_connection(persist=True)` — then the values go only
+to the OS keychain, never into `profiles.json`.
 
 ### GUI profiles
 
@@ -80,6 +82,54 @@ Profile credentials resolve **environment first, OS keychain
 second**: for a credential field with a well-known variable the
 server checks the environment, then the keychain entry the GUI
 wrote (`vector-inspector` service, `profile:<id>`).
+
+### Creating connections (`vi_create_connection`)
+
+An agent can also register a connection the GUI does not know
+about, without a launch spec:
+
+```
+vi_create_connection(
+  name="work", provider="qdrant",
+  config={"type": "http", "host": "localhost", "port": 6333},
+  credentials={"api_key": "..."},   # optional; secrets go here only
+  persist=False,                    # default: session-only
+)
+```
+
+`config` holds the same non-secret fields a GUI profile stores
+(`type`, `path`, `host`, `port`, ...); a credential field inside
+`config` is refused. `credentials` values are used for this
+session, win over environment/keychain resolution, and are never
+echoed back. The connection is opened eagerly, so bad config or
+credentials fail at registration time (and nothing stays
+registered). Duplicate names — against launch specs, session
+connections, and profiles — are rejected.
+
+With `persist=True` the profile is additionally appended to
+`profiles.json` in the GUI's own entry shape (non-secret fields
+plus `credential_fields`), and any credentials are stored in the
+OS keychain under `profile:<id>` exactly as the GUI stores them,
+so the connection survives a server restart and shows up in the
+GUI. This is all-or-nothing: if the keychain write or the profile
+save fails, nothing is saved and the connection is not registered.
+`persist=True` needs the server to have been started with a
+profiles source (the CLI does this by default).
+
+### Creating databases (`vi_create_database`)
+
+Distinct from connecting, as in VI itself:
+
+- **Embedded providers (ChromaDB, LanceDB)** — pass `path`: a new
+  database is created at that path (connecting to a fresh path
+  creates one, like in the GUI). The new database is not
+  registered; follow with `vi_create_connection` to use it.
+- **Server-backed providers (Qdrant, Pinecone, pgvector, Weaviate,
+  Milvus)** — pass `name` and `vector_size`: creates whatever the
+  provider's create operation creates through its existing
+  `create_collection` semantics (a Pinecone index, a pgvector
+  table, a collection, ...), with that provider's privileges. If
+  a provider cannot do it, the tool says so plainly.
 
 | Provider | Field | Environment variable |
 |---|---|---|
@@ -136,8 +186,10 @@ All tools take a `connection` name. Tool results are JSON text.
 | Tool | What it does |
 |---|---|
 | `vi_list_providers` | Supported providers and whether each client library is installed. |
-| `vi_list_connections` | Every connection available (launch specs + GUI profiles): name, provider, source, credential fields, connected state. Never includes secrets or config values. |
+| `vi_list_connections` | Every connection available (launch specs + GUI profiles + session-created): name, provider, source, credential fields, connected state. Never includes secrets or config values. |
 | `vi_connect` | Open a named connection (or confirm it is open). Never returns credentials. |
+| `vi_create_connection` | Register (and open) a new connection: `name`, `provider`, `config` (non-secret), `credentials` (optional), `persist` (default false; true also saves profile + keychain secrets). |
+| `vi_create_database` | Create a database: embedded providers take `path`; server-backed providers take `name` + `vector_size` (+ `distance`). |
 | `vi_list_collections` | Collection names on a connection. |
 | `vi_collection_info` | Schema, vector size, distance, item count, supported filter operators. |
 | `vi_search` | Search by text (embedded server-side) or raw vectors, with metadata filters. |
@@ -150,7 +202,8 @@ All tools take a `connection` name. Tool results are JSON text.
 | `vi_connection_info` | Provider and connected state. Never includes credentials. |
 
 Mutating tools (`vi_add_items`, `vi_update_items`,
-`vi_delete_items`, `vi_create_collection`, `vi_delete_collection`)
+`vi_delete_items`, `vi_create_collection`, `vi_delete_collection`,
+`vi_create_connection`, `vi_create_database`)
 are blocked with a clear error when the server runs with
 `--read-only`.
 
@@ -255,7 +308,7 @@ never picked automatically.
   `ORT_DISABLE_TELEMETRY=0` before launching the server; the CLI
   and provider both respect an explicit setting and never override
   it.
-- **`--read-only`** blocks all five mutating tools.
+- **`--read-only`** blocks all seven mutating tools.
 - **`vi_get_items` pages with a capped limit** (default 50, max
   100) — no unbounded collection dumps into an agent's context.
 - **No secrets in tool output**: connection info and errors are

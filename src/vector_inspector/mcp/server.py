@@ -6,6 +6,9 @@ come from launch specs (see ``config.py``) and from the desktop
 GUI's saved profiles (see ``profiles.py``), and open lazily on
 first use, staying open for the server's lifetime. A profile saved
 in the GUI mid-session is usable without restarting the server.
+``vi_create_connection`` can also register a brand-new connection
+for the session, or — only when ``persist=True`` is passed — save
+it to ``profiles.json`` (secrets to the OS keychain only).
 
 Safety rules (PRD):
 - stdio only; never ``print()`` to stdout — logging goes to stderr.
@@ -24,6 +27,8 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
+from dataclasses import replace
 from typing import Any
 
 from mcp.server import MCPServer
@@ -33,11 +38,15 @@ from vector_inspector.core.connections import get_connection_class
 from vector_inspector.core.connections.base_connection import VectorDBConnection
 from vector_inspector.core.provider_factory import ProviderFactory
 from vector_inspector.mcp.config import (
+    DEFAULT_ENV_VARS,
     PROVIDER_EXTRAS,
+    SECRET_PARAMS,
     SUPPORTED_PROVIDERS,
     ConnectionConfig,
+    delete_keychain_credentials,
+    write_keychain_credentials,
 )
-from vector_inspector.mcp.profiles import GuiProfiles
+from vector_inspector.mcp.profiles import GuiProfiles, append_profile
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +63,14 @@ MUTATING_TOOLS = frozenset(
         "vi_delete_items",
         "vi_create_collection",
         "vi_delete_collection",
+        "vi_create_connection",
+        "vi_create_database",
     }
 )
+
+# Providers whose databases are local files/directories: creating a
+# database means creating it at a path (connecting creates it there).
+_EMBEDDED_PROVIDERS = frozenset({"chromadb", "lancedb"})
 
 _SECRET_KEY_PARTS = ("api_key", "apikey", "password", "passwd", "token", "secret")
 
@@ -102,7 +117,7 @@ def _to_json(payload: Any) -> str:
 def _embedding_error_message(exc: BaseException) -> str | None:
     """Return the PRD's clear message if this is a missing-embedding-model failure."""
     text = f"{type(exc).__name__}: {exc}".lower()
-    if "embedding" in text or isinstance(exc, (ImportError, ModuleNotFoundError)):
+    if "embedding" in text or isinstance(exc, ImportError | ModuleNotFoundError):
         return (
             "Text search needs an embedding model, and none is available: "
             "install sentence-transformers (pip install "
@@ -175,6 +190,25 @@ class ConnectionRegistry:
             raise ToolError(
                 f"Server is running in read-only mode; {tool} is blocked. Restart without --read-only to allow writes."
             )
+
+    def register_config(self, cfg: ConnectionConfig) -> None:
+        """Register a session connection config; rejects duplicate names."""
+        if cfg.name in self.names:
+            raise ToolError(
+                f"A connection named '{cfg.name}' already exists. "
+                "Choose a different name, or use the existing connection."
+            )
+        self._configs[cfg.name] = cfg
+
+    def unregister_config(self, name: str) -> None:
+        """Drop a session config (and its live connection, if open). Used to roll back a failed registration."""
+        self._configs.pop(name, None)
+        conn = self._connections.pop(name, None)
+        if conn is not None:
+            try:
+                conn.disconnect()
+            except Exception as exc:
+                logger.warning("Error disconnecting rolled-back connection '%s': %s", name, exc)
 
     def get(self, name: str) -> VectorDBConnection:
         """Return the live connection, opening it on first use.
@@ -283,6 +317,204 @@ def create_server(
                 "connection": connection,
                 "connected": conn.is_connected,
                 "info": conn.get_connection_info(),
+            }
+        )
+
+    @mcp.tool()
+    def vi_create_connection(
+        name: str,
+        provider: str,
+        config: dict | None = None,
+        credentials: dict | None = None,
+        persist: bool = False,
+    ) -> str:
+        """Register a new connection and connect it, so the other tools can use it in this session.
+
+        ``config`` holds the provider's non-secret fields (``type``,
+        ``path``, ``host``, ``port``, ... — the same fields a GUI
+        profile stores). Secret values go in ``credentials``, never
+        in ``config``, and are never echoed back.
+
+        By default the connection exists only for this server
+        process's lifetime and nothing is written to disk. With
+        ``persist=True`` the profile is also appended to the GUI's
+        ``profiles.json`` (non-secret fields only, the same entry
+        shape the GUI writes) and any credentials are stored in the
+        OS keychain the way the GUI stores them, so the connection
+        is still there after the server restarts. If saving fails,
+        nothing is saved and the connection is not registered.
+        Blocked in read-only mode.
+        """
+        registry.require_writable("vi_create_connection")
+        name = (name or "").strip()
+        if not name:
+            raise ToolError("vi_create_connection needs a non-empty connection name.")
+        if provider not in SUPPORTED_PROVIDERS:
+            raise ToolError(f"Unknown provider '{provider}'. Supported providers: {', '.join(SUPPORTED_PROVIDERS)}.")
+        config = dict(config or {})
+        secret_in_config = sorted(SECRET_PARAMS & set(config))
+        if secret_in_config:
+            raise ToolError(
+                f"Config for '{name}' contains credential field(s) {secret_in_config}: "
+                "pass secret values in the 'credentials' argument, never in 'config'."
+            )
+        credentials = {str(key): str(value) for key, value in dict(credentials or {}).items()}
+        cfg = ConnectionConfig(
+            name=name,
+            provider=provider,
+            params=config,
+            secret_env={
+                field_name: DEFAULT_ENV_VARS[(provider, field_name)]
+                for field_name in credentials
+                if (provider, field_name) in DEFAULT_ENV_VARS
+            },
+            credential_fields=tuple(credentials),
+            credentials=credentials,
+        )
+        registry.register_config(cfg)
+        try:
+            # Connect eagerly so bad config/credentials fail here, at
+            # registration time, rather than on some later tool call.
+            registry.get(name)
+        except ToolError:
+            registry.unregister_config(name)
+            raise
+
+        profile_id: str | None = None
+        if persist:
+            if registry._profiles is None:
+                registry.unregister_config(name)
+                raise ToolError(
+                    "This server was started without a GUI profiles source, so the connection "
+                    "cannot be saved. Restart with profiles enabled, or register it session-only."
+                )
+            profile_id = str(uuid.uuid4())
+            if credentials and not write_keychain_credentials(profile_id, credentials):
+                registry.unregister_config(name)
+                raise ToolError(
+                    f"Connection '{name}' validated but its credentials could not be stored in "
+                    "the OS keychain (keyring unavailable or failed), so it was not saved or "
+                    "registered. Install/fix a keyring backend, or register session-only "
+                    "without credentials."
+                )
+            entry = {
+                "id": profile_id,
+                "name": name,
+                "provider": provider,
+                "config": config,
+                "credential_fields": list(credentials),
+            }
+            try:
+                append_profile(registry._profiles.path, entry)
+            except (OSError, ValueError) as exc:
+                if credentials:
+                    delete_keychain_credentials(profile_id)
+                registry.unregister_config(name)
+                raise ToolError(
+                    f"Connection '{name}' validated but could not be saved to the profiles "
+                    f"file: {exc} It was not registered."
+                ) from exc
+            registry._configs[name] = replace(cfg, profile_id=profile_id)
+
+        return _to_json(
+            {
+                "connection": name,
+                "provider": provider,
+                "connected": True,
+                "persisted": profile_id is not None,
+                "profile_id": profile_id,
+                "credential_fields": list(credentials),
+            }
+        )
+
+    @mcp.tool()
+    def vi_create_database(
+        connection: str,
+        path: str | None = None,
+        name: str | None = None,
+        vector_size: int | None = None,
+        distance: str = "Cosine",
+    ) -> str:
+        """Create a new database through an existing connection. Blocked in read-only mode.
+
+        Embedded providers (ChromaDB, LanceDB): pass ``path`` — a new
+        database is created at that path, the same way connecting to
+        a fresh path creates one in the GUI. The new database is not
+        registered as a connection; create one with
+        ``vi_create_connection`` to use it.
+
+        Server-backed providers (Qdrant, Pinecone, pgvector,
+        Weaviate, Milvus): pass ``name`` and ``vector_size``. This
+        creates whatever that provider's create operation creates
+        through its existing ``create_collection`` semantics (a
+        Pinecone index, a pgvector table, a collection, ...), with
+        that provider's privilege requirements. If the provider does
+        not support the operation, this tool says so plainly.
+        """
+        registry.require_writable("vi_create_database")
+        cfg = registry._config_for(connection)
+        if cfg is None:
+            # registry.get raises the canonical unknown-connection error.
+            registry.get(connection)
+        assert cfg is not None  # for type checkers; get() above never returns normally here
+        provider = cfg.provider
+        conn = registry.get(connection)
+
+        if provider in _EMBEDDED_PROVIDERS:
+            if not path:
+                raise ToolError(
+                    f"{provider} database creation needs a 'path' for the new database "
+                    "(creation through an existing connection creates the database at that path)."
+                )
+            new_config: dict[str, Any] = {"path": path}
+            if provider == "chromadb":
+                new_config["type"] = "persistent"
+            new_conn = ProviderFactory.create(provider, new_config, {})
+            try:
+                created = new_conn.connect()
+            except Exception as exc:
+                raise ToolError(f"Creating a {provider} database at '{path}' failed: {exc}") from exc
+            finally:
+                try:
+                    new_conn.disconnect()
+                except Exception:
+                    pass
+            if not created:
+                raise ToolError(
+                    f"Creating a {provider} database at '{path}' failed: the provider "
+                    "reported failure (see server log for detail)."
+                )
+            return _to_json({"connection": connection, "provider": provider, "created": True, "path": path})
+
+        if not name:
+            raise ToolError(
+                f"{provider} database creation needs a 'name' (for Pinecone, the index name; "
+                "for other server-backed providers, the database/collection name to create)."
+            )
+        if vector_size is None:
+            raise ToolError(
+                f"{provider} database creation needs 'vector_size' (the vector dimension "
+                "for the new database/index/collection)."
+            )
+        try:
+            ok = conn.create_collection(name, vector_size, distance)
+        except NotImplementedError as exc:
+            raise ToolError(f"Provider '{provider}' does not support database creation through a connection.") from exc
+        except Exception as exc:
+            raise ToolError(f"Create database failed on '{connection}' ({name}): {exc}") from exc
+        if not ok:
+            raise ToolError(
+                f"Create database failed on '{connection}' ({name}): the provider reported "
+                "failure or does not support this operation (see server log for detail)."
+            )
+        return _to_json(
+            {
+                "connection": connection,
+                "provider": provider,
+                "created": True,
+                "name": name,
+                "vector_size": vector_size,
+                "distance": distance,
             }
         )
 

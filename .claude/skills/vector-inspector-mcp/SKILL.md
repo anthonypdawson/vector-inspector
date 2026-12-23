@@ -1,6 +1,6 @@
 ---
 name: vector-inspector-mcp
-description: Work with vector databases (ChromaDB, Qdrant, Pinecone, LanceDB, pgvector, Weaviate, Milvus) through the Vector Inspector MCP server — start it, connect, create collections, add/search/get items, and filter with provider-native syntax. Use when the user asks to inspect, search, or manage a vector database via MCP, or when a task needs embeddings or similarity search over one of these providers.
+description: Work with vector databases (ChromaDB, Qdrant, Pinecone, LanceDB, pgvector, Weaviate, Milvus) through the Vector Inspector MCP server — start it, connect (including registering a brand-new connection, optionally saved to the GUI profiles file), create databases and collections, add/search/get items, and filter with provider-native syntax. Use when the user asks to inspect, search, or manage a vector database via MCP, or when a task needs embeddings or similarity search over one of these providers.
 ---
 
 # Vector Inspector MCP Server
@@ -63,22 +63,32 @@ against its well-known environment variable first
 (`PINECONE_API_KEY`, `QDRANT_API_KEY`, `WEAVIATE_API_KEY`,
 `PGPASSWORD`), then the OS keychain entry the GUI wrote. A literal
 secret in a spec is refused outright (it would leak into `ps`
-output and shell history). The server never writes credentials
-anywhere, and tool output never includes them.
+output and shell history). Credentials passed directly to
+`vi_create_connection` win over both for that session. The server
+writes credentials nowhere except one explicit case: when
+`vi_create_connection` is called with `persist=True`, the values
+go to the OS keychain only (same `vector-inspector` /
+`profile:<id>` entry the GUI writes) — never into
+`profiles.json`. Tool output and error messages never include
+secret values.
 
 Other flags: `--read-only` (below), `--log-level` (default
 `WARNING`, logs to stderr — stdout is the MCP protocol wire).
 
-## Tools (13)
+## Tools (15)
 
-All tools take a `connection` name, except `vi_list_providers` and
-`vi_list_connections`. Results are JSON text.
+All tools take a `connection` name, except `vi_list_providers`,
+`vi_list_connections`, and `vi_create_connection` (which defines a
+new connection instead of naming an existing one). Results are
+JSON text.
 
 | Tool | Args | What it does |
 |---|---|---|
 | `vi_list_providers` | — | Supported providers and whether each client library is installed. |
-| `vi_list_connections` | — | Every connection available (launch specs + GUI profiles): name, provider, source, credential fields, connected state. |
+| `vi_list_connections` | — | Every connection available (launch specs + GUI profiles + session-created): name, provider, source, credential fields, connected state. |
 | `vi_connect` | `connection` | Open a named connection (or confirm it is already open). |
+| `vi_create_connection` | `name`, `provider`, `config`, `credentials`, `persist` (default false) | Register and open a new connection. Session-only unless `persist=True` (then also saved to `profiles.json` + keychain). See "Creating connections and databases". |
+| `vi_create_database` | `connection`, `path`, `name`, `vector_size`, `distance` (default `"Cosine"`) | Create a database through an existing connection. Embedded: `path`. Server-backed: `name` + `vector_size`. |
 | `vi_list_collections` | `connection` | Collection names on a connection. |
 | `vi_collection_info` | `connection`, `collection` | Schema, vector size, distance, item count, supported filter operators. |
 | `vi_search` | `connection`, `collection`, `query_texts` **or** `query_embeddings`, `n_results` (default 10), `where`, `where_document` | Search by text (embedded server-side) or raw vectors. Exactly one of `query_texts` / `query_embeddings`. |
@@ -90,6 +100,101 @@ All tools take a `connection` name, except `vi_list_providers` and
 | `vi_delete_collection` | `connection`, `collection` | Delete a whole collection. Destructive. |
 | `vi_connection_info` | `connection` | Provider and connected state. Never includes credentials. |
 
+## Creating connections and databases
+
+Connecting and creating stay separate, as in VI itself: a
+connection is a named way to reach a server or directory;
+`vi_create_database` makes a new database through one.
+
+### `vi_create_connection` — register a connection the GUI does not know
+
+```text
+vi_create_connection(
+  name="work", provider="qdrant",
+  config={"type": "http", "host": "localhost", "port": 6333},
+  credentials={"api_key": "..."},   # optional; secrets only here
+  persist=False)                    # default: this session only
+```
+
+- `name` must be new — duplicates against launch specs, session
+  connections, and GUI profiles are rejected. `provider` must be
+  one of `SUPPORTED_PROVIDERS` (`vi_list_providers`).
+- `config` takes the provider's non-secret fields — the same
+  fields a GUI profile stores in `profiles.json`:
+  - chromadb: `{"type": "persistent", "path": ...}` or
+    `{"type": "http", "host": ..., "port": ...}`
+  - lancedb: `{"path": ...}`
+  - qdrant: `{"type": "http", "host": ..., "port": ...}` or
+    `{"type": "persistent", "path": ...}`
+  - pinecone: `{}` (the API key is the credential)
+  - pgvector: `{"type": "http", "host": ..., "port": ...,
+    "database": ..., "user": ...}` plus `password` credential
+  - weaviate: `{"type": "cloud", "url": ...}`,
+    `{"type": "http", "host": ..., "port": ...}`, or
+    `{"type": "persistent", "path": ...}` plus `api_key` credential
+  - milvus: `{"type": "persistent", "path": ...}` or
+    `{"type": "http", "host": ..., "port": ...}`
+- A credential field (`api_key`, `api_token`, `password`) inside
+  `config` is refused — pass such values in `credentials`. They
+  are used for this session, win over environment/keychain
+  resolution, and never appear in results or errors.
+- Registration connects eagerly: bad config or credentials fail
+  at create time and leave nothing registered. On success the
+  connection is immediately usable by every other tool in the
+  same session — no restart.
+- Writable-gated: blocked under `--read-only`, like the other
+  mutating tools.
+
+**Saving it (`persist=True`) is opt-in and all-or-nothing.** The
+default (`persist=False`, or omitted) writes nothing to disk; the
+connection dies with the server process. With `persist=True`:
+
+- one entry is appended to `~/.vector-inspector/profiles.json`
+  in the GUI's own shape (`id`, `name`, `provider`, non-secret
+  `config`, `credential_fields`) — the write is atomic and
+  preserves existing profiles and `last_active_connections`;
+- any `credentials` are stored in the OS keychain as
+  `profile:<id>` under the `vector-inspector` service, exactly
+  as the GUI's `CredentialService` stores them — values never
+  enter `profiles.json`;
+- the saved profile then behaves like any GUI profile: usable
+  after a server restart and visible in the desktop app.
+
+If the keychain write fails (no keyring backend, locked store)
+or the profiles file cannot be updated (malformed file, name
+taken in the meantime), the call fails, nothing is saved, and
+the connection is not registered — retry session-only, or fix
+the store and retry. `persist=True` also needs the server to
+have a profiles source, which the normal CLI launch provides;
+a server started without one refuses plainly. Choose
+`persist=True` only when the user wants the connection kept —
+it changes the user's GUI profile list.
+
+### `vi_create_database` — create a database through a connection
+
+```text
+# Embedded (ChromaDB, LanceDB): a new database at a path.
+vi_create_database(connection="lance", path="./new-lance-db")
+
+# Server-backed: name + vector_size (+ optional distance).
+vi_create_database(connection="work", name="docs", vector_size=384)
+```
+
+- Embedded providers create the database at `path` the way
+  connecting to a fresh path does in the GUI. The new database
+  is **not** registered as a connection — follow with
+  `vi_create_connection` pointing at the same path to use it.
+- Server-backed providers (Qdrant, Pinecone, pgvector, Weaviate,
+  Milvus) run that provider's existing create operation through
+  its `create_collection` semantics — a Pinecone index, a
+  pgvector table, a collection — under that provider's
+  privilege requirements. `name` and `vector_size` are both
+  required. If a provider does not support the operation, the
+  tool says so instead of faking success.
+- Writable-gated like the other mutating tools. Creating a
+  database is not creating a collection: for an existing
+  database use `vi_create_collection`.
+
 ## Workflow
 
 1. `vi_list_connections` — see what is available and switch
@@ -98,15 +203,20 @@ All tools take a `connection` name, except `vi_list_providers` and
 2. `vi_list_providers` — confirm the provider's client is
    installed (unavailable providers report the exact extra to
    install; the server never crashes on a missing client).
-3. `vi_connect` — optional health check; any tool opens its
+3. If the database you need is not listed, register it with
+   `vi_create_connection` (`persist=True` only when it should be
+   kept in `profiles.json`); if the database itself does not
+   exist yet, create it with `vi_create_database` first. See
+   "Creating connections and databases".
+4. `vi_connect` — optional health check; any tool opens its
    connection lazily anyway.
-4. `vi_create_collection` with the collection's `vector_size`
+5. `vi_create_collection` with the collection's `vector_size`
    (must match the embedding dimension — 384 for the default
    model, below).
-5. `vi_add_items` in batches (hundreds of documents per call, not
+6. `vi_add_items` in batches (hundreds of documents per call, not
    thousands). Pass `embeddings` only when you already have
    vectors; otherwise documents are embedded server-side.
-6. `vi_search` with `query_texts`, then `vi_get_items` by id for
+7. `vi_search` with `query_texts`, then `vi_get_items` by id for
    full records. Page large collections with `vi_get_items`
    (`limit`/`offset`), never in one call.
 
@@ -173,9 +283,10 @@ A bad filter surfaces the provider's error verbatim.
 
 ## Read-only mode
 
-`--read-only` blocks all five mutating tools with a clear error:
+`--read-only` blocks all seven mutating tools with a clear error:
 `vi_add_items`, `vi_update_items`, `vi_delete_items`,
-`vi_create_collection`, `vi_delete_collection`. Reads
+`vi_create_collection`, `vi_delete_collection`,
+`vi_create_connection`, `vi_create_database`. Reads
 (`vi_search`, `vi_get_items`, `vi_list_*`, `vi_*_info`,
 `vi_connect`) still work. Restart without `--read-only` to allow
 writes. `vi_delete_items` always requires `ids` or `where`;

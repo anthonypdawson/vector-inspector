@@ -8,11 +8,16 @@ no test touches the real OS keychain.
 
 import json
 import os
+import sys
 
 import pytest
 
-from vector_inspector.mcp.config import ConnectionConfig
-from vector_inspector.mcp.profiles import GuiProfiles, load_profiles
+from vector_inspector.mcp.config import (
+    ConnectionConfig,
+    delete_keychain_credentials,
+    write_keychain_credentials,
+)
+from vector_inspector.mcp.profiles import GuiProfiles, append_profile, load_profiles
 
 
 def _write_profiles(path, profiles):
@@ -175,3 +180,100 @@ def test_resolve_spec_config_unchanged(monkeypatch):
         secret_env={"api_key": "MY_API_KEY"},
     )
     assert cfg.resolve_credentials() == {"api_key": "secret-value"}
+
+
+def test_resolve_literal_credentials_win(monkeypatch):
+    """Per-call credentials (vi_create_connection) beat env and keychain."""
+    monkeypatch.setenv("PINECONE_API_KEY", "env-key")
+    monkeypatch.setattr(
+        "vector_inspector.mcp.config.read_keychain_credentials",
+        lambda profile_id: {"api_key": "keychain-key"},
+    )
+    cfg = ConnectionConfig(
+        name="pine",
+        provider="pinecone",
+        credential_fields=("api_key",),
+        profile_id="id-pine",
+        credentials={"api_key": "per-call-key"},
+    )
+    assert cfg.resolve_credentials() == {"api_key": "per-call-key"}
+
+
+# --- append_profile (opt-in persist) ----------------------------------------
+
+
+def _new_entry(name="saved-later"):
+    return {
+        "id": "id-new",
+        "name": name,
+        "provider": "chromadb",
+        "config": {"type": "persistent", "path": "./chroma-new"},
+        "credential_fields": [],
+    }
+
+
+def test_append_profile_creates_file_and_round_trips(tmp_path):
+    path = tmp_path / "profiles.json"
+    append_profile(path, _new_entry())
+    assert set(load_profiles(path)) == {"saved-later"}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["profiles"] == [_new_entry()]
+
+
+def test_append_profile_preserves_existing_entries_and_keys(tmp_path):
+    path = tmp_path / "profiles.json"
+    path.write_text(
+        json.dumps({"profiles": [_chroma_profile()], "last_active_connections": ["id-chroma"]}),
+        encoding="utf-8",
+    )
+    append_profile(path, _new_entry())
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert [p["name"] for p in data["profiles"]] == ["local", "saved-later"]
+    assert data["last_active_connections"] == ["id-chroma"]
+
+
+def test_append_profile_duplicate_name_rejected(tmp_path):
+    path = tmp_path / "profiles.json"
+    _write_profiles(path, [_chroma_profile()])
+    with pytest.raises(ValueError, match="already exists"):
+        append_profile(path, _new_entry(name="local"))
+
+
+def test_append_profile_malformed_file_refused(tmp_path):
+    path = tmp_path / "profiles.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing"):
+        append_profile(path, _new_entry())
+    # The malformed file is left untouched.
+    assert path.read_text(encoding="utf-8") == "{not json"
+
+
+# --- keychain write helpers ---------------------------------------------------
+
+
+class _FakeKeyring:
+    def __init__(self, fail=False):
+        self.store = {}
+        self.fail = fail
+
+    def set_password(self, service, username, value):
+        if self.fail:
+            raise RuntimeError("keyring locked")
+        self.store[(service, username)] = value
+
+    def delete_password(self, service, username):
+        self.store.pop((service, username), None)
+
+
+def test_write_keychain_credentials_round_trip(monkeypatch):
+    fake = _FakeKeyring()
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    assert write_keychain_credentials("id-1", {"api_key": "k"}) is True
+    assert fake.store[("vector-inspector", "profile:id-1")] == json.dumps({"api_key": "k"})
+    assert delete_keychain_credentials("id-1") is True
+    assert fake.store == {}
+
+
+def test_write_keychain_credentials_failure_returns_false(monkeypatch):
+    monkeypatch.setitem(sys.modules, "keyring", _FakeKeyring(fail=True))
+    assert write_keychain_credentials("id-1", {"api_key": "k"}) is False

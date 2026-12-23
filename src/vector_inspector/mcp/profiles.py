@@ -6,17 +6,27 @@ config (host, port, path, ...), and the names of its credential
 fields. The credential *values* live in the OS keychain, never in
 this file (see :func:`vector_inspector.mcp.config.read_keychain_credentials`).
 
-The MCP server reads this file (never writes it) so a connection
-configured once in the GUI is usable here without duplicating it in
-a launch spec. ``GuiProfiles.load`` re-reads only when the file's
-mtime changes, so a profile saved in the GUI mid-session is picked
-up by the next tool call — no server restart.
+The MCP server reads this file so a connection configured once in
+the GUI is usable here without duplicating it in a launch spec.
+``GuiProfiles.load`` re-reads only when the file's mtime changes, so
+a profile saved in the GUI mid-session is picked up by the next tool
+call — no server restart.
+
+The one write path is :func:`append_profile`, used only when a
+caller explicitly asks ``vi_create_connection`` to persist
+(``persist=True``). It appends one entry in the GUI's own shape
+(``id`` / ``name`` / ``provider`` / non-secret ``config`` /
+``credential_fields``) and touches nothing else in the file. The
+GUI's ``ProfileService`` cannot be reused here: it is a Qt
+``QObject`` and this module must stay importable without Qt.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 
 from vector_inspector.mcp.config import DEFAULT_ENV_VARS, SUPPORTED_PROVIDERS, ConnectionConfig
@@ -91,3 +101,52 @@ class GuiProfiles:
 def load_profiles(path: str | Path | None = None) -> dict[str, ConnectionConfig]:
     """One-shot read of the GUI profiles file (no caching)."""
     return GuiProfiles(path).load()
+
+
+def append_profile(path: str | Path, profile: dict) -> None:
+    """Append one profile entry to the profiles file, atomically.
+
+    ``profile`` must already be in the GUI's entry shape and must
+    contain non-secret values only — credential *values* belong in
+    the OS keychain (see ``config.write_keychain_credentials``),
+    never in this entry.
+
+    Existing entries and other top-level keys (e.g.
+    ``last_active_connections``) are preserved. The write goes to a
+    sibling temp file and is ``os.replace``d into place, so a crash
+    mid-write cannot leave a truncated profiles file.
+
+    Raises:
+        ValueError: If the existing file is unreadable/malformed
+            (refusing to overwrite it) or a profile with the same
+            name already exists.
+        OSError: If the file cannot be written.
+    """
+    target = Path(path)
+    data: dict = {"profiles": []}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Refusing to update unreadable profiles file {target}: {exc}") from exc
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("profiles", []), list):
+            raise ValueError(f"Refusing to update malformed profiles file {target}")
+        data = loaded
+    profiles = data.setdefault("profiles", [])
+    name = profile.get("name")
+    if any(isinstance(entry, dict) and entry.get("name") == name for entry in profiles):
+        raise ValueError(f"A profile named '{name}' already exists in {target}")
+    profiles.append(profile)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".profiles-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

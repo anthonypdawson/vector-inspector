@@ -605,3 +605,255 @@ def test_launch_spec_wins_on_name_conflict(tmp_path):
             "connected": False,
         }
     ]
+
+
+# --- vi_create_connection ---------------------------------------------------
+
+
+def _connection_names(server):
+    return [c["name"] for c in call_json(server, "vi_list_connections", {})["connections"]]
+
+
+def test_create_connection_session_only_and_usable(tmp_path):
+    server, profiles_path = _profile_server(tmp_path, [])
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "newdb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "newdb")},
+        },
+    )
+    assert payload["connection"] == "newdb"
+    assert payload["connected"] is True
+    assert payload["persisted"] is False
+    assert payload["profile_id"] is None
+    # Nothing written to the profiles file.
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+    # Usable by the existing tools in the same session.
+    call_json(
+        server,
+        "vi_create_collection",
+        {"connection": "newdb", "collection": "docs", "vector_size": DIM},
+    )
+    call_json(
+        server,
+        "vi_add_items",
+        {
+            "connection": "newdb",
+            "collection": "docs",
+            "documents": DOCS,
+            "ids": IDS,
+            "embeddings": VECTORS,
+        },
+    )
+    listed = call_json(server, "vi_list_collections", {"connection": "newdb"})
+    assert listed["collections"] == ["docs"]
+    found = call_json(
+        server,
+        "vi_search",
+        {"connection": "newdb", "collection": "docs", "query_embeddings": [VECTORS[0]], "n_results": 1},
+    )
+    assert found["results"]
+
+
+def test_create_connection_rejects_unknown_provider(tmp_path):
+    server, _ = _profile_server(tmp_path, [])
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {"name": "x", "provider": "nosuchdb", "config": {}},
+    )
+    assert "Unknown provider" in err
+    assert "x" not in _connection_names(server)
+
+
+def test_create_connection_rejects_duplicate_and_secret_in_config(tmp_path):
+    server, _ = _profile_server(
+        tmp_path,
+        [_chroma_profile(tmp_path, "gui-local")],
+        launch_specs=[f"cli@chromadb?type=persistent&path={tmp_path / 'cli'}"],
+    )
+    cfg = {"type": "persistent", "path": str(tmp_path / "other")}
+    for taken in ("gui-local", "cli"):
+        err = call_error(
+            server,
+            "vi_create_connection",
+            {"name": taken, "provider": "chromadb", "config": cfg},
+        )
+        assert "already exists" in err
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {"name": "sneaky", "provider": "pinecone", "config": {"api_key": "literal-secret"}},
+    )
+    assert "credentials" in err
+    assert "sneaky" not in _connection_names(server)
+
+
+def test_create_connection_invalid_config_rolls_back(tmp_path):
+    server, _ = _profile_server(tmp_path, [])
+    # pgvector without a connection type is rejected by ProviderFactory.
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {"name": "badpg", "provider": "pgvector", "config": {}},
+    )
+    assert "badpg" in err
+    assert "badpg" not in _connection_names(server)
+
+
+def test_create_connection_persist_writes_profile(tmp_path):
+    server, profiles_path = _profile_server(tmp_path, [])
+    payload = call_json(
+        server,
+        "vi_create_connection",
+        {
+            "name": "saveddb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "saveddb")},
+            "persist": True,
+        },
+    )
+    assert payload["persisted"] is True
+    data = json.loads(profiles_path.read_text(encoding="utf-8"))
+    assert len(data["profiles"]) == 1
+    entry = data["profiles"][0]
+    assert entry["id"] == payload["profile_id"]
+    assert entry["name"] == "saveddb"
+    assert entry["provider"] == "chromadb"
+    assert entry["config"] == {"type": "persistent", "path": str(tmp_path / "saveddb")}
+    assert entry["credential_fields"] == []
+
+    # A fresh server over the same file sees and can use the profile.
+    server2 = create_server(parse_connection_specs([]), profiles=GuiProfiles(profiles_path))
+    assert "saveddb" in _connection_names(server2)
+    assert call_json(server2, "vi_connect", {"connection": "saveddb"})["connected"] is True
+
+
+def test_create_connection_persist_stores_secret_only_in_keychain(tmp_path, monkeypatch):
+    stored = {}
+
+    def fake_write(profile_id, credentials):
+        stored[profile_id] = dict(credentials)
+        return True
+
+    monkeypatch.setattr("vector_inspector.mcp.server.write_keychain_credentials", fake_write)
+    server, profiles_path = _profile_server(tmp_path, [])
+    text, err, is_error = call(
+        server,
+        "vi_create_connection",
+        {
+            "name": "tokendb",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "tokendb")},
+            "credentials": {"token": "tok-secret-123"},
+            "persist": True,
+        },
+    )
+    assert not is_error, err
+    assert "tok-secret-123" not in text
+    assert stored == {json.loads(text)["profile_id"]: {"token": "tok-secret-123"}}
+    file_text = profiles_path.read_text(encoding="utf-8")
+    assert "tok-secret-123" not in file_text
+    entry = json.loads(file_text)["profiles"][0]
+    assert entry["credential_fields"] == ["token"]
+
+
+def test_create_connection_persist_keychain_failure_saves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "vector_inspector.mcp.server.write_keychain_credentials",
+        lambda profile_id, credentials: False,
+    )
+    server, profiles_path = _profile_server(tmp_path, [])
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {
+            "name": "unsaved",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "unsaved")},
+            "credentials": {"token": "tok-secret-123"},
+            "persist": True,
+        },
+    )
+    assert "keychain" in err
+    assert "tok-secret-123" not in err
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["profiles"] == []
+    assert "unsaved" not in _connection_names(server)
+
+
+def test_create_connection_persist_without_profiles_source(tmp_path):
+    server = create_server(parse_connection_specs([]))
+    err = call_error(
+        server,
+        "vi_create_connection",
+        {
+            "name": "nowhere",
+            "provider": "chromadb",
+            "config": {"type": "persistent", "path": str(tmp_path / "nowhere")},
+            "persist": True,
+        },
+    )
+    assert "profiles source" in err
+    assert "nowhere" not in _connection_names(server)
+
+
+def test_create_tools_blocked_read_only(read_only_server):
+    err = call_error(
+        read_only_server,
+        "vi_create_connection",
+        {"name": "ro", "provider": "chromadb", "config": {"type": "persistent", "path": "./x"}},
+    )
+    assert "read-only" in err
+    err = call_error(
+        read_only_server,
+        "vi_create_database",
+        {"connection": "chroma", "path": "./somewhere-new"},
+    )
+    assert "read-only" in err
+
+
+# --- vi_create_database -----------------------------------------------------
+
+
+def test_create_database_embedded_creates_at_path(mcp_server, tmp_path):
+    new_path = tmp_path / "brand-new-lance"
+    payload = call_json(
+        mcp_server,
+        "vi_create_database",
+        {"connection": "lance", "path": str(new_path)},
+    )
+    assert payload["created"] is True
+    assert payload["provider"] == "lancedb"
+    assert payload["path"] == str(new_path)
+    assert new_path.exists()
+
+
+def test_create_database_embedded_needs_path(mcp_server):
+    err = call_error(mcp_server, "vi_create_database", {"connection": "lance"})
+    assert "path" in err
+
+
+def test_create_database_server_backed_via_create_semantics(tmp_path):
+    pytest.importorskip("qdrant")
+    server, _ = _profile_server(tmp_path, [])
+    call_json(
+        server,
+        "vi_create_connection",
+        {"name": "qmem", "provider": "qdrant", "config": {}},
+    )
+    err = call_error(server, "vi_create_database", {"connection": "qmem"})
+    assert "name" in err
+    err = call_error(server, "vi_create_database", {"connection": "qmem", "name": "things"})
+    assert "vector_size" in err
+    payload = call_json(
+        server,
+        "vi_create_database",
+        {"connection": "qmem", "name": "things", "vector_size": DIM},
+    )
+    assert payload["created"] is True
+    assert payload["name"] == "things"
+    listed = call_json(server, "vi_list_collections", {"connection": "qmem"})
+    assert "things" in listed["collections"]
