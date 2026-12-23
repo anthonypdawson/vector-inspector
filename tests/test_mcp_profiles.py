@@ -17,7 +17,14 @@ from vector_inspector.mcp.config import (
     delete_keychain_credentials,
     write_keychain_credentials,
 )
-from vector_inspector.mcp.profiles import GuiProfiles, append_profile, load_profiles
+from vector_inspector.mcp.profiles import (
+    GuiProfiles,
+    McpConnections,
+    append_mcp_connection,
+    append_profile,
+    load_mcp_connections,
+    load_profiles,
+)
 
 
 def _write_profiles(path, profiles):
@@ -277,3 +284,59 @@ def test_write_keychain_credentials_round_trip(monkeypatch):
 def test_write_keychain_credentials_failure_returns_false(monkeypatch):
     monkeypatch.setitem(sys.modules, "keyring", _FakeKeyring(fail=True))
     assert write_keychain_credentials("id-1", {"api_key": "k"}) is False
+
+
+# --- McpConnections (mcp-connections.json) ------------------------------------
+
+
+def _mcp_entry(name="saved", secret_env=None):
+    return {
+        "id": f"id-{name}",
+        "name": name,
+        "provider": "pinecone",
+        "config": {},
+        "credential_fields": ["api_key"],
+        "secret_env": secret_env if secret_env is not None else {"api_key": "MY_PINECONE_KEY"},
+    }
+
+
+def test_append_and_load_mcp_connection_round_trip(tmp_path):
+    path = tmp_path / "mcp-connections.json"
+    append_mcp_connection(path, _mcp_entry())
+    configs = load_mcp_connections(path)
+    assert set(configs) == {"saved"}
+    saved = configs["saved"]
+    assert saved.provider == "pinecone"
+    assert saved.profile_id == "id-saved"
+    assert saved.credential_fields == ("api_key",)
+    # Stored env mapping wins over the guessed default.
+    assert saved.secret_env == {"api_key": "MY_PINECONE_KEY"}
+
+
+def test_load_mcp_connections_skips_malformed_and_defaults_env(tmp_path):
+    path = tmp_path / "mcp-connections.json"
+    entry = _mcp_entry(name="plain")
+    del entry["secret_env"]
+    path.write_text(
+        json.dumps(
+            {
+                "connections": [
+                    entry,
+                    {"id": "x", "name": "bad", "provider": "nosuchdb", "config": {}},
+                    {"id": "y", "name": "", "provider": "pinecone", "config": {}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    configs = McpConnections(path).load()
+    assert set(configs) == {"plain"}
+    # No stored mapping: well-known default env var applies.
+    assert configs["plain"].secret_env == {"api_key": "PINECONE_API_KEY"}
+
+
+def test_append_mcp_connection_duplicate_name_rejected(tmp_path):
+    path = tmp_path / "mcp-connections.json"
+    append_mcp_connection(path, _mcp_entry())
+    with pytest.raises(ValueError, match="already exists"):
+        append_mcp_connection(path, _mcp_entry())

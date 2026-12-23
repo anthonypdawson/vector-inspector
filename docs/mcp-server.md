@@ -60,23 +60,28 @@ pg@pgvector?type=http&host=localhost&port=5432&database=vdb&user=postgres&passwo
 Secrets are never written in a spec. A value of the form
 `env:VARNAME` is resolved from the process environment at connect
 time; a literal secret in a spec is refused outright (it would leak
-into `ps` output and shell history). The server does not persist
-credentials anywhere unless a caller explicitly saves a connection
-with `vi_create_connection(persist=True)` — then the values go only
-to the OS keychain, never into `profiles.json`.
+into `ps` output and shell history). Saved connections store
+credential values only in the OS keychain — never in
+`mcp-connections.json` or `profiles.json`.
 
 ### GUI profiles
 
 Connections saved in the desktop GUI are loaded automatically
 from `~/.vector-inspector/profiles.json` — no `--connection`
-needed. A launch spec wins when it shares a profile's name, so an
-explicit spec is still the way to override a GUI profile.
+needed. Connections the agent creates itself are saved by default
+to the MCP-owned `~/.vector-inspector/mcp-connections.json`.
+Name precedence: launch specs win, then the MCP connections file,
+then GUI profiles.
 
 A profile saved in the GUI mid-session is usable without
 restarting the server: the profile file is re-read whenever a tool
 names a connection the server has not seen yet. `vi_list_connections`
-lists everything available (launch specs + profiles) so an agent
-can discover connections and switch between them per call.
+lists everything available (launch specs + MCP connections +
+profiles, each with its source) so an agent can discover
+connections and switch between them per call. The MCP server
+writes the GUI file only on an explicit `save_to="gui"` request:
+the GUI rewrites it wholesale from memory, so an MCP append there
+could be silently clobbered by a later GUI save.
 
 Profile credentials resolve **environment first, OS keychain
 second**: for a credential field with a well-known variable the
@@ -93,7 +98,7 @@ vi_create_connection(
   name="work", provider="qdrant",
   config={"type": "http", "host": "localhost", "port": 6333},
   credentials={"api_key": "..."},   # optional; secrets go here only
-  persist=False,                    # default: session-only
+  save_to="mcp",                    # default; "gui" or "session" also valid
 )
 ```
 
@@ -106,15 +111,21 @@ credentials fail at registration time (and nothing stays
 registered). Duplicate names — against launch specs, session
 connections, and profiles — are rejected.
 
-With `persist=True` the profile is additionally appended to
-`profiles.json` in the GUI's own entry shape (non-secret fields
-plus `credential_fields`), and any credentials are stored in the
-OS keychain under `profile:<id>` exactly as the GUI stores them,
-so the connection survives a server restart and shows up in the
-GUI. This is all-or-nothing: if the keychain write or the profile
-save fails, nothing is saved and the connection is not registered.
-`persist=True` needs the server to have been started with a
-profiles source (the CLI does this by default).
+By default (`save_to="mcp"`) the connection is saved to the
+MCP-owned `mcp-connections.json` (non-secret fields,
+`credential_fields`, and `secret_env` env var names), and any
+credentials are stored in the OS keychain under `profile:<id>`
+exactly as the GUI stores them, so the connection survives a
+server restart. It does not appear in the GUI's profile list.
+With `save_to="gui"` the entry is instead appended to the GUI's
+`profiles.json` in the GUI's own shape, so it shows up in the
+desktop app; beware the clobber race above while the GUI is open.
+With `save_to="session"` nothing is written and the connection
+dies with the server process. This is all-or-nothing: if the
+keychain write or the file save fails, nothing is saved and the
+connection is not registered. Saving needs the server to have
+been started with the matching source (the CLI provides both by
+default); session-only registration always works.
 
 ### Creating databases (`vi_create_database`)
 
@@ -186,15 +197,16 @@ All tools take a `connection` name. Tool results are JSON text.
 | Tool | What it does |
 |---|---|
 | `vi_list_providers` | Supported providers and whether each client library is installed. |
-| `vi_list_connections` | Every connection available (launch specs + GUI profiles + session-created): name, provider, source, credential fields, connected state. Never includes secrets or config values. |
+| `vi_list_connections` | Every connection available (launch specs + MCP connections + GUI profiles + session-created): name, provider, source (`launch`/`mcp`/`profile`), credential fields, connected state. Never includes secrets or config values. |
 | `vi_connect` | Open a named connection (or confirm it is open). Never returns credentials. |
-| `vi_create_connection` | Register (and open) a new connection: `name`, `provider`, `config` (non-secret), `credentials` (optional), `persist` (default false; true also saves profile + keychain secrets). |
+| `vi_create_connection` | Register (and open) a new connection: `name`, `provider`, `config` (non-secret), `credentials` (optional), `save_to` (default `"mcp"`; `"gui"` writes `profiles.json`, `"session"` is ephemeral). |
 | `vi_create_database` | Create a database: embedded providers take `path`; server-backed providers take `name` + `vector_size` (+ `distance`). |
 | `vi_list_collections` | Collection names on a connection. |
 | `vi_collection_info` | Schema, vector size, distance, item count, supported filter operators. |
 | `vi_search` | Search by text (embedded server-side) or raw vectors, with metadata filters. |
 | `vi_get_items` | Fetch by id, or page through a collection (limit default 50, capped at 100). |
 | `vi_add_items` | Add documents / metadata / ids / embeddings. |
+| `vi_ingest_files` | Ingest files/directories from disk, embedded server-side (patterns, chunking, git-tracked-only). Counts only, never contents. |
 | `vi_update_items` | Update items by id. |
 | `vi_delete_items` | Delete by id or metadata filter (requires one — never deletes blindly). |
 | `vi_create_collection` | Create a collection (vector size + distance). |
@@ -203,9 +215,49 @@ All tools take a `connection` name. Tool results are JSON text.
 
 Mutating tools (`vi_add_items`, `vi_update_items`,
 `vi_delete_items`, `vi_create_collection`, `vi_delete_collection`,
-`vi_create_connection`, `vi_create_database`)
+`vi_create_connection`, `vi_create_database`, `vi_ingest_files`)
 are blocked with a clear error when the server runs with
 `--read-only`.
+
+### Ingesting files (`vi_ingest_files`)
+
+For content already on disk, `vi_ingest_files` reads and embeds
+it server-side — file contents never pass through the model:
+
+```
+vi_ingest_files(connection="work", collection="docs",
+                paths=["./repo"], git_tracked_only=True)
+```
+
+Files and directories may be mixed; directories expand
+recursively unless `recursive=False`, and `.git` internals are
+always pruned. `include`/`exclude` are fnmatch patterns against
+file name and full path. With `git_tracked_only`, directories
+expand through `git ls-files`. PDF, DOCX, HTML, and XML files are
+text-extracted like the GUI ingestion service (reused directly);
+the `mcp` extra includes pypdf and python-docx for this. Other
+files decode as UTF-8; binary and empty files are skipped and
+counted, and extraction failures are reported per file. Files
+are chunked exactly
+like the GUI ingestion service (the same `_chunk_text` splitter
+is reused): split on blank lines, hard-split long paragraphs, at
+most `chunk_chars` characters per chunk (default 1000, the GUI
+dialog default). `chunk_chars=0` disables chunking: one document
+per file, truncated to 6000 characters. Ids use the GUI scheme
+`<md5>-<chunk_index>`, and metadata mirrors the GUI fields
+(`file_path`, `filename`, `format`, `file_hash`, `parent_id`,
+`chunk_index`, `chunk_total`, counts, `ingested_at`; PDFs also carry `page_count`).
+Re-ingesting is idempotent by default: a file whose chunks
+already exist complete is skipped and counted as
+`skipped_duplicate`, partial leftovers and stale versions of
+the same path are cleaned up before re-adding, and
+`overwrite=True` re-adds even complete files. If a batch write
+fails, the current batch's chunks are cleaned up so a retry
+starts clean. Dedup checks use direct id lookups, because some
+providers ignore metadata filters.
+The result carries counts and failures only. Anything readable
+in an ingested file — secrets included — lands in the database,
+so exclude sensitive files explicitly.
 
 ## Filter syntax: provider-native, passed raw
 
@@ -308,7 +360,7 @@ never picked automatically.
   `ORT_DISABLE_TELEMETRY=0` before launching the server; the CLI
   and provider both respect an explicit setting and never override
   it.
-- **`--read-only`** blocks all seven mutating tools.
+- **`--read-only`** blocks all eight mutating tools.
 - **`vi_get_items` pages with a capped limit** (default 50, max
   100) — no unbounded collection dumps into an agent's context.
 - **No secrets in tool output**: connection info and errors are
@@ -334,7 +386,7 @@ pytest tests/test_mcp_config.py tests/test_mcp_import_no_qt.py tests/test_mcp_se
 
 - `test_mcp_import_no_qt.py` — the gate test, kept permanently: the
   provider layer and the MCP server import in a subprocess with
-  PySide6 blocked, and the server lists exactly the 12 `vi_*` tools.
+  PySide6 blocked, and the server lists exactly the 16 `vi_*` tools.
 - `test_mcp_server.py` — every tool's result shape plus one
   realistic failure each, against local Chroma (persistent) and
   LanceDB fixtures, through real MCP dispatch (`server.call_tool`).

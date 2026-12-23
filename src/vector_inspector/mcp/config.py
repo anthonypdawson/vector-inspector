@@ -16,9 +16,9 @@ Examples::
 Secrets are never written in a spec. A value of the form
 ``env:VARNAME`` is resolved from the process environment at connect
 time; the spec only ever names the variable. The server does not
-persist credentials anywhere unless a caller explicitly asks
-``vi_create_connection`` to save the profile (``persist=True``), in
-which case the values go only to the OS keychain.
+persist credentials anywhere unless a connection is saved
+(``vi_create_connection`` by default, unless ``save_to="session"``),
+in which case the values go only to the OS keychain.
 """
 
 from __future__ import annotations
@@ -140,8 +140,8 @@ class ConnectionConfig:
     environment variable it is resolved from at connect time.
     ``credentials`` holds literal credential values handed to
     ``vi_create_connection`` for this session only; it wins over the
-    environment and the keychain, and is never written to
-    ``profiles.json`` or echoed in tool output.
+    environment and the keychain, and is never written to either
+    connections file or echoed in tool output.
 
     GUI-profile configs also carry ``credential_fields`` (the field
     names the GUI stored for this profile) and ``profile_id`` (the

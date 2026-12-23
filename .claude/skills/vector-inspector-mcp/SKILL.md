@@ -1,6 +1,6 @@
 ---
 name: vector-inspector-mcp
-description: Work with vector databases (ChromaDB, Qdrant, Pinecone, LanceDB, pgvector, Weaviate, Milvus) through the Vector Inspector MCP server — start it, connect (including registering a brand-new connection, optionally saved to the GUI profiles file), create databases and collections, add/search/get items, and filter with provider-native syntax. Use when the user asks to inspect, search, or manage a vector database via MCP, or when a task needs embeddings or similarity search over one of these providers.
+description: Work with vector databases (ChromaDB, Qdrant, Pinecone, LanceDB, pgvector, Weaviate, Milvus) through the Vector Inspector MCP server — start it, connect (including registering a brand-new connection, optionally saved to the GUI profiles file), create databases and collections, ingest files from disk, add/search/get items, and filter with provider-native syntax. Use when the user asks to inspect, search, or manage a vector database via MCP, or when a task needs embeddings or similarity search over one of these providers.
 ---
 
 # Vector Inspector MCP Server
@@ -52,9 +52,11 @@ repeatable `--connection`, or semicolon-separated in
 Connections saved in the desktop GUI are also loaded
 automatically from `~/.vector-inspector/profiles.json`, and a
 profile saved in the GUI mid-session is usable without
-restarting. A launch spec wins when it shares a profile's name.
-Connections open **lazily on first use** and stay open for the
-server lifetime.
+restarting. Connections the agent creates are saved by default
+to the MCP-owned `~/.vector-inspector/mcp-connections.json` and
+loaded at startup. Precedence on name conflicts: launch specs,
+then `mcp-connections.json`, then GUI profiles. Connections open
+**lazily on first use** and stay open for the server lifetime.
 
 **Secrets are env-first, keychain-second.** In a launch spec a
 value of the form `env:VARNAME` is resolved from the process
@@ -64,18 +66,16 @@ against its well-known environment variable first
 `PGPASSWORD`), then the OS keychain entry the GUI wrote. A literal
 secret in a spec is refused outright (it would leak into `ps`
 output and shell history). Credentials passed directly to
-`vi_create_connection` win over both for that session. The server
-writes credentials nowhere except one explicit case: when
-`vi_create_connection` is called with `persist=True`, the values
-go to the OS keychain only (same `vector-inspector` /
-`profile:<id>` entry the GUI writes) — never into
-`profiles.json`. Tool output and error messages never include
-secret values.
+`vi_create_connection` win over both for that session. Saved
+connections store credential values only in the OS keychain
+(same `vector-inspector` / `profile:<id>` entry the GUI writes)
+— never in `mcp-connections.json` or `profiles.json`. Tool output
+and error messages never include secret values.
 
 Other flags: `--read-only` (below), `--log-level` (default
 `WARNING`, logs to stderr — stdout is the MCP protocol wire).
 
-## Tools (15)
+## Tools (16)
 
 All tools take a `connection` name, except `vi_list_providers`,
 `vi_list_connections`, and `vi_create_connection` (which defines a
@@ -85,15 +85,16 @@ JSON text.
 | Tool | Args | What it does |
 |---|---|---|
 | `vi_list_providers` | — | Supported providers and whether each client library is installed. |
-| `vi_list_connections` | — | Every connection available (launch specs + GUI profiles + session-created): name, provider, source, credential fields, connected state. |
+| `vi_list_connections` | — | Every connection available (launch specs + MCP connections + GUI profiles + session-created): name, provider, source (`launch`/`mcp`/`profile`), credential fields, connected state. |
 | `vi_connect` | `connection` | Open a named connection (or confirm it is already open). |
-| `vi_create_connection` | `name`, `provider`, `config`, `credentials`, `persist` (default false) | Register and open a new connection. Session-only unless `persist=True` (then also saved to `profiles.json` + keychain). See "Creating connections and databases". |
+| `vi_create_connection` | `name`, `provider`, `config`, `credentials`, `save_to` (default `"mcp"`) | Register and open a new connection. Saved by default to `mcp-connections.json` (+ keychain secrets); `save_to="gui"` writes `profiles.json`; `save_to="session"` is ephemeral. See "Creating connections and databases". |
 | `vi_create_database` | `connection`, `path`, `name`, `vector_size`, `distance` (default `"Cosine"`) | Create a database through an existing connection. Embedded: `path`. Server-backed: `name` + `vector_size`. |
 | `vi_list_collections` | `connection` | Collection names on a connection. |
 | `vi_collection_info` | `connection`, `collection` | Schema, vector size, distance, item count, supported filter operators. |
 | `vi_search` | `connection`, `collection`, `query_texts` **or** `query_embeddings`, `n_results` (default 10), `where`, `where_document` | Search by text (embedded server-side) or raw vectors. Exactly one of `query_texts` / `query_embeddings`. |
 | `vi_get_items` | `connection`, `collection`, `ids`, `limit` (default 50, capped at 100), `offset` | Fetch by id, or page through a collection. No `where` param. |
 | `vi_add_items` | `connection`, `collection`, `documents`, `metadatas`, `ids`, `embeddings` | Add items. Documents are embedded server-side when no `embeddings` are given. |
+| `vi_ingest_files` | `connection`, `collection`, `paths`, `recursive`, `include`, `exclude`, `chunk_chars`, `git_tracked_only`, `batch_size` | Ingest files/directories from disk, embedded server-side. Prefer this over reading files into context and re-emitting them via `vi_add_items`. See "Ingesting files". |
 | `vi_update_items` | `connection`, `collection`, `ids`, `documents`, `metadatas`, `embeddings` | Update items by id. |
 | `vi_delete_items` | `connection`, `collection`, `ids`, `where` | Delete by id or metadata filter. Requires one — never deletes blindly. |
 | `vi_create_collection` | `connection`, `collection`, `vector_size`, `distance` (default `"Cosine"`) | Create a collection. |
@@ -113,7 +114,7 @@ vi_create_connection(
   name="work", provider="qdrant",
   config={"type": "http", "host": "localhost", "port": 6333},
   credentials={"api_key": "..."},   # optional; secrets only here
-  persist=False)                    # default: this session only
+  save_to="mcp")                    # default; "gui" or "session" also valid
 ```
 
 - `name` must be new — duplicates against launch specs, session
@@ -145,30 +146,38 @@ vi_create_connection(
 - Writable-gated: blocked under `--read-only`, like the other
   mutating tools.
 
-**Saving it (`persist=True`) is opt-in and all-or-nothing.** The
-default (`persist=False`, or omitted) writes nothing to disk; the
-connection dies with the server process. With `persist=True`:
+**Saving it is the default and is all-or-nothing.** `save_to`
+chooses the target: `"mcp"` (default) appends to the MCP-owned
+`~/.vector-inspector/mcp-connections.json`; `"gui"` appends an
+entry in the GUI's own shape to `~/.vector-inspector/profiles.json`
+so it shows up in the desktop app — use only when the user wants
+that, because the GUI rewrites that file wholesale from memory
+and a later GUI save can clobber the entry; `"session"` writes
+nothing. For `"mcp"`:
 
-- one entry is appended to `~/.vector-inspector/profiles.json`
-  in the GUI's own shape (`id`, `name`, `provider`, non-secret
-  `config`, `credential_fields`) — the write is atomic and
-  preserves existing profiles and `last_active_connections`;
+- entry shape: `id`, `name`, `provider`, non-secret `config`,
+  `credential_fields`, and `secret_env` (field -> env var name);
+  the write is atomic and preserves other entries and keys;
 - any `credentials` are stored in the OS keychain as
   `profile:<id>` under the `vector-inspector` service, exactly
   as the GUI's `CredentialService` stores them — values never
-  enter `profiles.json`;
-- the saved profile then behaves like any GUI profile: usable
-  after a server restart and visible in the desktop app.
+  enter any connections file;
+- the saved connection survives a server restart. It does not
+  appear in the GUI's profile list. (`"gui"` entries do, and
+  carry no `secret_env` — the GUI format has nowhere to put it.)
+
+Name precedence: launch specs, then `mcp-connections.json`, then
+GUI profiles. Use `save_to="session"` only for a throwaway
+connection that dies with the server process.
 
 If the keychain write fails (no keyring backend, locked store)
-or the profiles file cannot be updated (malformed file, name
+or the target file cannot be updated (malformed file, name
 taken in the meantime), the call fails, nothing is saved, and
-the connection is not registered — retry session-only, or fix
-the store and retry. `persist=True` also needs the server to
-have a profiles source, which the normal CLI launch provides;
-a server started without one refuses plainly. Choose
-`persist=True` only when the user wants the connection kept —
-it changes the user's GUI profile list.
+the connection is not registered — retry with
+`save_to="session"`, or fix the store and retry. Saving needs
+the matching source enabled, which the normal CLI launch
+provides for both files; a server started without one refuses
+plainly (session-only still works).
 
 ### `vi_create_database` — create a database through a connection
 
@@ -195,19 +204,72 @@ vi_create_database(connection="work", name="docs", vector_size=384)
   database is not creating a collection: for an existing
   database use `vi_create_collection`.
 
+### Ingesting files (`vi_ingest_files`)
+
+```text
+vi_ingest_files(connection="work", collection="docs",
+                paths=["./repo"], git_tracked_only=True)
+# or chunked:
+vi_ingest_files(connection="work", collection="docs",
+                paths=["./repo/docs"], chunk_chars=2000,
+                exclude=["*.lock"])
+```
+
+- The server reads files itself and embeds through the
+  `vi_add_items` path — file contents never pass through your
+  context. This is the right tool for "embed this repo/folder",
+  not a script and not reading files into the conversation.
+- `paths` mixes files and directories; directories recurse
+  unless `recursive=False`; `.git` internals are always pruned.
+- `include`/`exclude` are fnmatch patterns against file name and
+  full path (`exclude` wins). `git_tracked_only=True` expands
+  directories through `git ls-files` (explicit files always
+  included).
+- PDF, DOCX, HTML, and XML are text-extracted like the GUI
+  service (reused directly); other files decode as UTF-8.
+  Binary and empty files are skipped and counted, extraction
+  failures reported per file. Chunking matches the GUI ingestion service (same
+  splitter, reused): blank-line paragraphs, hard-split long
+  ones, default max 1000 chars (`chunk_chars`).
+  `chunk_chars=0` means one truncated document per file.
+- Ids and metadata match the GUI scheme: id is
+  `<md5>-<chunk_index>`, with `file_path`, `filename`,
+  `file_hash`, `parent_id`, `chunk_index`, `chunk_total`, and
+  counts stored. Re-ingesting the same file version reuses ids.
+- Re-ingesting is idempotent by default: complete duplicates are
+  skipped (`skipped_duplicate`), stale versions of an edited
+  file are cleaned up, and `overwrite=True` forces a re-add.
+  A failed batch cleans up its own chunks so retries start clean.
+- Result carries counts and failures only, never contents.
+  Anything readable in an ingested file (secrets included)
+  lands in the database: exclude sensitive files explicitly.
+- Writable-gated like the other mutating tools.
+
 ## Workflow
 
+0. **Remember the working pair yourself.** The server keeps no
+   current connection or collection, deliberately: shared active
+   state would race if two clients ever used one server, and
+   would go stale across restarts. Track the pair in this
+   conversation, state it plainly when it changes, and rediscover
+   it at session start (step 1, then `vi_list_collections`). If
+   the pair is still ambiguous — the user speaks vaguely, or more
+   than one candidate fits — present a numbered list of options
+   and ask. Never guess a database.
 1. `vi_list_connections` — see what is available and switch
    between connections; every other tool takes the connection
    name per call.
 2. `vi_list_providers` — confirm the provider's client is
    installed (unavailable providers report the exact extra to
    install; the server never crashes on a missing client).
-3. If the database you need is not listed, register it with
-   `vi_create_connection` (`persist=True` only when it should be
-   kept in `profiles.json`); if the database itself does not
-   exist yet, create it with `vi_create_database` first. See
-   "Creating connections and databases".
+3. If the connection you need is not listed, register it with
+   `vi_create_connection` (saved to `mcp-connections.json` by
+   default; `save_to="session"` for session-only,
+   `save_to="gui"` only when the user wants a GUI profile); if
+   the database
+   itself does not exist yet, create it with
+   `vi_create_database` first. See "Creating connections and
+   databases".
 4. `vi_connect` — optional health check; any tool opens its
    connection lazily anyway.
 5. `vi_create_collection` with the collection's `vector_size`
@@ -215,7 +277,9 @@ vi_create_database(connection="work", name="docs", vector_size=384)
    model, below).
 6. `vi_add_items` in batches (hundreds of documents per call, not
    thousands). Pass `embeddings` only when you already have
-   vectors; otherwise documents are embedded server-side.
+   vectors; otherwise documents are embedded server-side. For
+   files already on disk, use `vi_ingest_files` instead — never
+   read a tree into context just to re-emit it as documents.
 7. `vi_search` with `query_texts`, then `vi_get_items` by id for
    full records. Page large collections with `vi_get_items`
    (`limit`/`offset`), never in one call.
@@ -283,10 +347,10 @@ A bad filter surfaces the provider's error verbatim.
 
 ## Read-only mode
 
-`--read-only` blocks all seven mutating tools with a clear error:
+`--read-only` blocks all eight mutating tools with a clear error:
 `vi_add_items`, `vi_update_items`, `vi_delete_items`,
 `vi_create_collection`, `vi_delete_collection`,
-`vi_create_connection`, `vi_create_database`. Reads
+`vi_create_connection`, `vi_create_database`, `vi_ingest_files`. Reads
 (`vi_search`, `vi_get_items`, `vi_list_*`, `vi_*_info`,
 `vi_connect`) still work. Restart without `--read-only` to allow
 writes. `vi_delete_items` always requires `ids` or `where`;
