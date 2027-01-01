@@ -15,8 +15,10 @@ Examples::
 
 Secrets are never written in a spec. A value of the form
 ``env:VARNAME`` is resolved from the process environment at connect
-time; the spec only ever names the variable. The server never
-persists credentials anywhere.
+time; the spec only ever names the variable. The server does not
+persist credentials anywhere unless a connection is saved
+(``vi_create_connection`` by default, unless ``save_to="session"``),
+in which case the values go only to the OS keychain.
 """
 
 from __future__ import annotations
@@ -79,6 +81,41 @@ def read_keychain_credentials(profile_id: str) -> dict[str, str] | None:
     return data if isinstance(data, dict) else None
 
 
+def write_keychain_credentials(profile_id: str, credentials: dict[str, str]) -> bool:
+    """Store one profile's credentials in the OS keychain.
+
+    Writes the same entry the GUI's ``CredentialService`` writes:
+    a JSON object under service ``vector-inspector``, username
+    ``profile:<id>``. Returns False when keyring is unavailable or
+    the write fails, so the caller can refuse to save a profile
+    whose secrets would then exist nowhere. Never raises.
+    """
+    try:
+        import keyring
+    except ImportError:
+        return False
+    try:
+        keyring.set_password(KEYCHAIN_SERVICE, f"profile:{profile_id}", json.dumps(credentials))
+    except Exception as exc:  # keyring backends raise on locked/missing stores
+        logger.debug("Keychain write failed for profile %s: %s", profile_id, exc)
+        return False
+    return True
+
+
+def delete_keychain_credentials(profile_id: str) -> bool:
+    """Delete one profile's keychain entry (best-effort rollback). Never raises."""
+    try:
+        import keyring
+    except ImportError:
+        return False
+    try:
+        keyring.delete_password(KEYCHAIN_SERVICE, f"profile:{profile_id}")
+    except Exception as exc:
+        logger.debug("Keychain delete failed for profile %s: %s", profile_id, exc)
+        return False
+    return True
+
+
 # Provider name -> pip extra that provides its client, for the
 # "not installed" hint in vi_list_providers.
 PROVIDER_EXTRAS = {
@@ -101,6 +138,10 @@ class ConnectionConfig:
     ``params`` are the non-secret ProviderFactory config values.
     ``secret_env`` maps a credential name (e.g. ``api_key``) to the
     environment variable it is resolved from at connect time.
+    ``credentials`` holds literal credential values handed to
+    ``vi_create_connection`` for this session only; it wins over the
+    environment and the keychain, and is never written to either
+    connections file or echoed in tool output.
 
     GUI-profile configs also carry ``credential_fields`` (the field
     names the GUI stored for this profile) and ``profile_id`` (the
@@ -114,6 +155,7 @@ class ConnectionConfig:
     secret_env: dict[str, str] = field(default_factory=dict)
     credential_fields: tuple[str, ...] = ()
     profile_id: str | None = None
+    credentials: dict[str, str] = field(default_factory=dict)
 
     def resolve_credentials(self) -> dict[str, str]:
         """Resolve credential values: environment first, keychain second.
@@ -133,6 +175,9 @@ class ConnectionConfig:
         credentials: dict[str, str] = {}
         keychain: dict[str, str] | None = None
         for field_name in fields:
+            if self.credentials.get(field_name):
+                credentials[field_name] = self.credentials[field_name]
+                continue
             var = self.secret_env.get(field_name)
             if var:
                 value = os.environ.get(var)

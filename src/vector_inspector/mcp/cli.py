@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> None:
     # Imports happen after arg parsing and env setup, mirroring _cli.py:
     # nothing in this path imports Qt.
     from vector_inspector.mcp.config import load_configs
-    from vector_inspector.mcp.profiles import GuiProfiles
+    from vector_inspector.mcp.profiles import GuiProfiles, McpConnections
     from vector_inspector.mcp.server import create_server
 
     try:
@@ -115,15 +115,18 @@ def main(argv: list[str] | None = None) -> None:
 
     profiles = GuiProfiles()
     profile_configs = profiles.load()
+    mcp_connections = McpConnections()
+    mcp_configs = mcp_connections.load()
 
-    if not configs and not profile_configs:
+    if not configs and not mcp_configs and not profile_configs:
         logger.warning(
             "No connections configured. Pass --connection specs, set "
-            "VI_MCP_CONNECTIONS, or save a connection in the desktop "
-            "GUI; vi_list_providers still works."
+            "VI_MCP_CONNECTIONS, save a connection in the desktop "
+            "GUI, or create one with vi_create_connection; "
+            "vi_list_providers still works."
         )
 
-    server = create_server(configs, read_only=args.read_only, profiles=profiles)
+    server = create_server(configs, read_only=args.read_only, profiles=profiles, mcp_connections=mcp_connections)
     # create_server() imports the provider layer, which pins the
     # "vector_inspector" parent logger to WARNING (see core/logging)
     # and adds its own handler alongside basicConfig's root handler.
@@ -134,7 +137,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("vector_inspector").propagate = False
     logger.info(
         "Serving %d connection(s) over stdio (read_only=%s)",
-        len(set(configs) | set(profile_configs)),
+        len(set(configs) | set(mcp_configs) | set(profile_configs)),
         args.read_only,
     )
     try:

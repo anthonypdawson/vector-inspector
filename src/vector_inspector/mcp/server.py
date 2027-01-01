@@ -6,6 +6,11 @@ come from launch specs (see ``config.py``) and from the desktop
 GUI's saved profiles (see ``profiles.py``), and open lazily on
 first use, staying open for the server's lifetime. A profile saved
 in the GUI mid-session is usable without restarting the server.
+``vi_create_connection`` can also register a brand-new connection:
+saved by default to the MCP-owned ``mcp-connections.json``
+(secrets to the OS keychain only), session-only with
+``save_to="session"``, or — only on explicit request — saved to
+the GUI's ``profiles.json`` with ``save_to="gui"``.
 
 Safety rules (PRD):
 - stdio only; never ``print()`` to stdout — logging goes to stderr.
@@ -22,8 +27,14 @@ Safety rules (PRD):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import subprocess
+import uuid
+from datetime import UTC, datetime
+from fnmatch import fnmatch
+from pathlib import Path
 from typing import Any
 
 from mcp.server import MCPServer
@@ -33,11 +44,24 @@ from vector_inspector.core.connections import get_connection_class
 from vector_inspector.core.connections.base_connection import VectorDBConnection
 from vector_inspector.core.provider_factory import ProviderFactory
 from vector_inspector.mcp.config import (
+    DEFAULT_ENV_VARS,
     PROVIDER_EXTRAS,
+    SECRET_PARAMS,
     SUPPORTED_PROVIDERS,
     ConnectionConfig,
+    delete_keychain_credentials,
+    write_keychain_credentials,
 )
-from vector_inspector.mcp.profiles import GuiProfiles
+from vector_inspector.mcp.profiles import (
+    GuiProfiles,
+    McpConnections,
+    append_mcp_connection,
+    append_profile,
+)
+from vector_inspector.services.file_ingestion_service import (
+    _chunk_text as _chunk_ingest_text,
+)
+from vector_inspector.services.file_ingestion_service import _extract_text
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +78,22 @@ MUTATING_TOOLS = frozenset(
         "vi_delete_items",
         "vi_create_collection",
         "vi_delete_collection",
+        "vi_create_connection",
+        "vi_create_database",
+        "vi_ingest_files",
     }
 )
+
+# vi_ingest_files: chunk_chars=0 falls back to one truncated
+# document per file of this many characters (the embedding model
+# truncates further); the default chunks paragraph-aware, like the
+# GUI ingestion service.
+_INGEST_SINGLE_DOC_CHARS = 6000
+_INGEST_MAX_FAILED_REPORTED = 20
+
+# Providers whose databases are local files/directories: creating a
+# database means creating it at a path (connecting creates it there).
+_EMBEDDED_PROVIDERS = frozenset({"chromadb", "lancedb"})
 
 _SECRET_KEY_PARTS = ("api_key", "apikey", "password", "passwd", "token", "secret")
 
@@ -102,7 +140,7 @@ def _to_json(payload: Any) -> str:
 def _embedding_error_message(exc: BaseException) -> str | None:
     """Return the PRD's clear message if this is a missing-embedding-model failure."""
     text = f"{type(exc).__name__}: {exc}".lower()
-    if "embedding" in text or isinstance(exc, (ImportError, ModuleNotFoundError)):
+    if "embedding" in text or isinstance(exc, ImportError | ModuleNotFoundError):
         return (
             "Text search needs an embedding model, and none is available: "
             "install sentence-transformers (pip install "
@@ -113,13 +151,130 @@ def _embedding_error_message(exc: BaseException) -> str | None:
     return None
 
 
+def _existing_ingest_ids(conn: Any, collection: str, candidate_ids: list[str]) -> tuple[int, list[str]]:
+    """(matched_count, ids_to_delete) for *candidate_ids* already present.
+
+    Direct id lookup, not a metadata query: some providers ignore
+    ``where`` filters in ``get_all_items`` (LanceDB does), which
+    would make hash-keyed dedup counts meaningless. LanceDB's
+    ``get_items`` also omits the ``ids`` key from its result, so
+    the matched count falls back to the documents returned, and
+    deletion falls back to the candidate ids (deleting an absent
+    id is a no-op for every provider).
+    """
+    try:
+        results = conn.get_items(collection, candidate_ids)
+    except Exception as exc:
+        logger.warning("Ingest dedup lookup failed: %s", exc)
+        return 0, []
+    results = results or {}
+    returned_ids = [str(item_id) for item_id in (results.get("ids") or [])]
+    if returned_ids:
+        return len(returned_ids), returned_ids
+    matched = len(results.get("documents") or [])
+    return matched, list(candidate_ids) if matched else []
+
+
+def _delete_ingest_ids(conn: Any, collection: str, ids: list[str]) -> None:
+    """Best-effort deletion of chunk ids. Failures logged and swallowed."""
+    if not ids:
+        return
+    try:
+        conn.delete_items(collection, ids=ids)
+    except Exception as exc:
+        logger.warning("Best-effort ingest chunk cleanup failed: %s", exc)
+
+
+def _delete_ingest_by_file_path(conn: Any, collection: str, file_path: str) -> None:
+    """Best-effort deletion of every chunk stored for one file path.
+
+    Removes stale versions of a file whose content changed (new
+    hash, same path), which hash-keyed cleanup cannot see. Scans
+    item metadata in Python because provider-side ``where``
+    filtering is not reliable across providers.
+    """
+    try:
+        results = conn.get_all_items(collection, limit=10000) or {}
+        ids = results.get("ids", [])
+        metadatas = results.get("metadatas", [])
+        stale = [
+            item_id
+            for item_id, meta in zip(ids, metadatas, strict=False)
+            if isinstance(meta, dict) and meta.get("file_path") == file_path
+        ]
+        _delete_ingest_ids(conn, collection, stale)
+    except Exception as exc:
+        logger.warning("Best-effort stale-chunk cleanup failed for %s: %s", file_path, exc)
+
+
+def _ingest_pattern_matches(path: Path, patterns: list[str]) -> bool:
+    """True when any pattern matches the file name or its full posix path."""
+    return any(fnmatch(path.name, pattern) or fnmatch(path.as_posix(), pattern) for pattern in patterns)
+
+
+def _expand_ingest_paths(
+    paths: list[str],
+    recursive: bool,
+    git_tracked_only: bool,
+    failures: list[dict[str, str]],
+) -> list[Path]:
+    """Expand ingest paths (files/directories) into a sorted, de-duplicated file list.
+
+    Missing paths and git failures are recorded in ``failures`` and
+    skipped, never raised — one bad path should not sink the ingest.
+    ``.git`` internals are always pruned from directory walks. With
+    ``git_tracked_only``, directories expand through ``git ls-files``
+    instead of the filesystem walk (explicitly listed files are
+    always included regardless).
+    """
+    candidates: list[Path] = []
+    for raw in paths:
+        given = Path(raw).expanduser()
+        if not given.exists():
+            failures.append({"path": raw, "error": "not found"})
+            continue
+        resolved = given.resolve()
+        if resolved.is_file():
+            candidates.append(resolved)
+            continue
+        if not resolved.is_dir():
+            failures.append({"path": raw, "error": "not a file or directory"})
+            continue
+        if git_tracked_only:
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(resolved), "ls-files"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                failures.append({"path": raw, "error": f"git ls-files failed: {exc}"})
+                continue
+            if proc.returncode != 0:
+                failures.append({"path": raw, "error": f"git ls-files failed: {proc.stderr.strip()[:200]}"})
+                continue
+            candidates.extend((resolved / line).resolve() for line in proc.stdout.splitlines() if line)
+            continue
+        found = resolved.rglob("*") if recursive else resolved.glob("*")
+        for entry in found:
+            if not entry.is_file():
+                continue
+            if ".git" in entry.relative_to(resolved).parts:
+                continue
+            candidates.append(entry.resolve())
+    return sorted(set(candidates), key=str)
+
+
 class ConnectionRegistry:
     """Named connections, opened lazily and kept for the server lifetime.
 
-    Launch specs (``configs``) are fixed at startup and win on name
-    conflicts. GUI profiles (``profiles``, a ``GuiProfiles``) are
-    re-read whenever a name is looked up, so a connection saved in
-    the GUI mid-session is usable without restarting the server.
+    Name precedence: launch specs and session registrations
+    (``configs``) win, then the MCP-owned connections file
+    (``mcp_connections``), then GUI profiles (``profiles``). Both
+    file stores are re-read whenever a name is looked up, so a
+    connection saved mid-session — in the GUI or by
+    ``vi_create_connection`` — is usable without restarting.
     """
 
     def __init__(
@@ -127,43 +282,64 @@ class ConnectionRegistry:
         configs: dict[str, ConnectionConfig],
         read_only: bool = False,
         profiles: GuiProfiles | None = None,
+        mcp_connections: McpConnections | None = None,
     ):
         self._configs = dict(configs)
         self._connections: dict[str, VectorDBConnection] = {}
         self.read_only = read_only
         self._profiles = profiles
         self._profile_configs: dict[str, ConnectionConfig] = {}
+        self._mcp_connections = mcp_connections
+        self._mcp_configs: dict[str, ConnectionConfig] = {}
+
+    def _refresh_mcp_connections(self) -> None:
+        """Re-read the MCP connections file, keeping launch/session specs on conflicts."""
+        if self._mcp_connections is None:
+            return
+        fresh = self._mcp_connections.load()
+        self._mcp_configs = {name: cfg for name, cfg in fresh.items() if name not in self._configs}
 
     def _refresh_profiles(self) -> None:
-        """Re-read GUI profiles, keeping launch specs on conflicts."""
+        """Re-read GUI profiles, keeping launch/session and MCP connections on conflicts."""
         if self._profiles is None:
             return
         fresh = self._profiles.load()
-        self._profile_configs = {name: cfg for name, cfg in fresh.items() if name not in self._configs}
+        taken = set(self._configs) | set(self._mcp_configs)
+        self._profile_configs = {name: cfg for name, cfg in fresh.items() if name not in taken}
+
+    def _refresh_stores(self) -> None:
+        self._refresh_mcp_connections()
+        self._refresh_profiles()
 
     @property
     def names(self) -> list[str]:
-        self._refresh_profiles()
-        return sorted(set(self._configs) | set(self._profile_configs))
+        self._refresh_stores()
+        return sorted(set(self._configs) | set(self._mcp_configs) | set(self._profile_configs))
 
     def _config_for(self, name: str) -> ConnectionConfig | None:
         if name in self._configs:
             return self._configs[name]
-        self._refresh_profiles()
-        return self._profile_configs.get(name)
+        self._refresh_stores()
+        return self._mcp_configs.get(name) or self._profile_configs.get(name)
 
     def list_connections(self) -> list[dict[str, Any]]:
         """Metadata for every available connection. Never includes secrets or config values."""
         entries = []
         for name in self.names:
-            cfg = self._configs.get(name) or self._profile_configs.get(name)
+            cfg = self._configs.get(name) or self._mcp_configs.get(name) or self._profile_configs.get(name)
             if cfg is None:  # pragma: no cover - names and configs are built together
                 continue
+            if name in self._configs:
+                source = "launch"
+            elif name in self._mcp_configs:
+                source = "mcp"
+            else:
+                source = "profile"
             entries.append(
                 {
                     "name": name,
                     "provider": cfg.provider,
-                    "source": "launch" if name in self._configs else "profile",
+                    "source": source,
                     "credential_fields": list(cfg.credential_fields or cfg.secret_env),
                     "connected": name in self._connections,
                 }
@@ -175,6 +351,34 @@ class ConnectionRegistry:
             raise ToolError(
                 f"Server is running in read-only mode; {tool} is blocked. Restart without --read-only to allow writes."
             )
+
+    def register_config(self, cfg: ConnectionConfig) -> None:
+        """Register a session connection config; rejects duplicate names."""
+        if cfg.name in self.names:
+            raise ToolError(
+                f"A connection named '{cfg.name}' already exists. "
+                "Choose a different name, or use the existing connection."
+            )
+        self._configs[cfg.name] = cfg
+
+    def unregister_config(self, name: str) -> None:
+        """Drop a session config (and its live connection, if open). Used to roll back a failed registration."""
+        self.detach_config(name)
+        conn = self._connections.pop(name, None)
+        if conn is not None:
+            try:
+                conn.disconnect()
+            except Exception as exc:
+                logger.warning("Error disconnecting rolled-back connection '%s': %s", name, exc)
+
+    def detach_config(self, name: str) -> None:
+        """Drop only the in-memory config, keeping any live connection.
+
+        Used after a persisted registration: the config moves to the
+        MCP connections file (found via ``_config_for`` on the next
+        lookup) while the already-open connection stays cached.
+        """
+        self._configs.pop(name, None)
 
     def get(self, name: str) -> VectorDBConnection:
         """Return the live connection, opening it on first use.
@@ -203,6 +407,10 @@ class ConnectionRegistry:
                 raise
             except Exception as exc:
                 raise ToolError(f"Connection '{name}' ({cfg.provider}) failed to connect: {exc}") from exc
+            # Mirror the GUI's ConnectionInstance: the connection
+            # carries its profile name so per-collection embedding
+            # model settings (SettingsService) resolve over MCP too.
+            conn.profile_name = name  # type: ignore[attr-defined]
             self._connections[name] = conn
         return self._connections[name]
 
@@ -219,16 +427,20 @@ def create_server(
     configs: dict[str, ConnectionConfig] | None = None,
     read_only: bool = False,
     profiles: GuiProfiles | None = None,
+    mcp_connections: McpConnections | None = None,
 ) -> MCPServer:
     """Build the MCP server for the given named connections.
 
-    ``configs`` are the launch specs; ``profiles`` is the GUI
-    profiles source, re-read on demand so connections saved in the
-    GUI are usable without restarting. Launch specs win on name
-    conflicts.
+    ``configs`` are the launch specs and win on name conflicts,
+    then ``mcp_connections`` (the MCP-owned connections file),
+    then ``profiles`` (the GUI profiles). Both file stores are
+    re-read on demand, so connections saved mid-session are
+    usable without restarting.
     """
     disable_telemetry()
-    registry = ConnectionRegistry(configs or {}, read_only=read_only, profiles=profiles)
+    registry = ConnectionRegistry(
+        configs or {}, read_only=read_only, profiles=profiles, mcp_connections=mcp_connections
+    )
     mcp = MCPServer(
         name="vector-inspector",
         title="Vector Inspector",
@@ -283,6 +495,225 @@ def create_server(
                 "connection": connection,
                 "connected": conn.is_connected,
                 "info": conn.get_connection_info(),
+            }
+        )
+
+    @mcp.tool()
+    def vi_create_connection(
+        name: str,
+        provider: str,
+        config: dict | None = None,
+        credentials: dict | None = None,
+        save_to: str = "mcp",
+    ) -> str:
+        """Register a new connection and connect it, so the other tools can use it in this session.
+
+        ``config`` holds the provider's non-secret fields (``type``,
+        ``path``, ``host``, ``port``, ... — the same fields a GUI
+        profile stores). Secret values go in ``credentials``, never
+        in ``config``, and are never echoed back.
+
+        ``save_to`` chooses where the saved connection lives:
+        ``"mcp"`` (default) writes the MCP-owned connections file
+        (``mcp-connections.json``: non-secret fields, credential
+        field names, and env var names only); ``"gui"`` writes an
+        entry in the GUI's own shape to ``profiles.json`` so it
+        shows up in the desktop app — note the GUI rewrites that
+        file wholesale from memory on save, so an entry appended
+        while the GUI holds unsaved state can be clobbered;
+        ``"session"`` writes nothing and the connection exists
+        only for this server process's lifetime. Saved credentials
+        go to the OS keychain the way the GUI stores them, never
+        into either file. If saving fails, nothing is saved and
+        the connection is not registered. Blocked in read-only mode.
+        """
+        registry.require_writable("vi_create_connection")
+        name = (name or "").strip()
+        if not name:
+            raise ToolError("vi_create_connection needs a non-empty connection name.")
+        if provider not in SUPPORTED_PROVIDERS:
+            raise ToolError(f"Unknown provider '{provider}'. Supported providers: {', '.join(SUPPORTED_PROVIDERS)}.")
+        if save_to not in ("mcp", "gui", "session"):
+            raise ToolError(f"Unknown save_to target '{save_to}'. Use 'mcp', 'gui', or 'session'.")
+        config = dict(config or {})
+        secret_in_config = sorted(SECRET_PARAMS & set(config))
+        if secret_in_config:
+            raise ToolError(
+                f"Config for '{name}' contains credential field(s) {secret_in_config}: "
+                "pass secret values in the 'credentials' argument, never in 'config'."
+            )
+        credentials = {str(key): str(value) for key, value in dict(credentials or {}).items()}
+        cfg = ConnectionConfig(
+            name=name,
+            provider=provider,
+            params=config,
+            secret_env={
+                field_name: DEFAULT_ENV_VARS[(provider, field_name)]
+                for field_name in credentials
+                if (provider, field_name) in DEFAULT_ENV_VARS
+            },
+            credential_fields=tuple(credentials),
+            credentials=credentials,
+        )
+        registry.register_config(cfg)
+        try:
+            # Connect eagerly so bad config/credentials fail here, at
+            # registration time, rather than on some later tool call.
+            registry.get(name)
+        except ToolError:
+            registry.unregister_config(name)
+            raise
+
+        profile_id: str | None = None
+        store = "session"
+        if save_to != "session":
+            source = registry._mcp_connections if save_to == "mcp" else registry._profiles
+            if source is None:
+                registry.unregister_config(name)
+                label = "MCP connections" if save_to == "mcp" else "GUI profiles"
+                raise ToolError(
+                    f"This server was started without a {label} source, so the connection "
+                    "cannot be saved there. Restart with that source enabled, save to another "
+                    "target, or register it session-only with save_to='session'."
+                )
+            profile_id = str(uuid.uuid4())
+            if credentials and not write_keychain_credentials(profile_id, credentials):
+                registry.unregister_config(name)
+                raise ToolError(
+                    f"Connection '{name}' validated but its credentials could not be stored in "
+                    "the OS keychain (keyring unavailable or failed), so it was not saved or "
+                    "registered. Install/fix a keyring backend, or register session-only "
+                    "without credentials."
+                )
+            entry = {
+                "id": profile_id,
+                "name": name,
+                "provider": provider,
+                "config": config,
+                "credential_fields": list(credentials),
+            }
+            if save_to == "mcp":
+                entry["secret_env"] = dict(cfg.secret_env)
+            try:
+                if save_to == "mcp":
+                    append_mcp_connection(source.path, entry)
+                else:
+                    append_profile(source.path, entry)
+            except (OSError, ValueError) as exc:
+                if credentials:
+                    delete_keychain_credentials(profile_id)
+                registry.unregister_config(name)
+                target_label = "MCP connections file" if save_to == "mcp" else "GUI profiles file"
+                raise ToolError(
+                    f"Connection '{name}' validated but could not be saved to the {target_label}: "
+                    f"{exc} It was not registered."
+                ) from exc
+            # The config now lives in the chosen file (found via
+            # _config_for on the next lookup); the live connection
+            # stays cached. Drop the temporary in-memory registration.
+            registry.detach_config(name)
+            store = "mcp-connections" if save_to == "mcp" else "profiles"
+
+        return _to_json(
+            {
+                "connection": name,
+                "provider": provider,
+                "connected": True,
+                "persisted": profile_id is not None,
+                "store": store,
+                "profile_id": profile_id,
+                "credential_fields": list(credentials),
+            }
+        )
+
+    @mcp.tool()
+    def vi_create_database(
+        connection: str,
+        path: str | None = None,
+        name: str | None = None,
+        vector_size: int | None = None,
+        distance: str = "Cosine",
+    ) -> str:
+        """Create a new database through an existing connection. Blocked in read-only mode.
+
+        Embedded providers (ChromaDB, LanceDB): pass ``path`` — a new
+        database is created at that path, the same way connecting to
+        a fresh path creates one in the GUI. The new database is not
+        registered as a connection; create one with
+        ``vi_create_connection`` to use it.
+
+        Server-backed providers (Qdrant, Pinecone, pgvector,
+        Weaviate, Milvus): pass ``name`` and ``vector_size``. This
+        creates whatever that provider's create operation creates
+        through its existing ``create_collection`` semantics (a
+        Pinecone index, a pgvector table, a collection, ...), with
+        that provider's privilege requirements. If the provider does
+        not support the operation, this tool says so plainly.
+        """
+        registry.require_writable("vi_create_database")
+        cfg = registry._config_for(connection)
+        if cfg is None:
+            # registry.get raises the canonical unknown-connection error.
+            registry.get(connection)
+        assert cfg is not None  # for type checkers; get() above never returns normally here
+        provider = cfg.provider
+        conn = registry.get(connection)
+
+        if provider in _EMBEDDED_PROVIDERS:
+            if not path:
+                raise ToolError(
+                    f"{provider} database creation needs a 'path' for the new database "
+                    "(creation through an existing connection creates the database at that path)."
+                )
+            new_config: dict[str, Any] = {"path": path}
+            if provider == "chromadb":
+                new_config["type"] = "persistent"
+            new_conn = ProviderFactory.create(provider, new_config, {})
+            try:
+                created = new_conn.connect()
+            except Exception as exc:
+                raise ToolError(f"Creating a {provider} database at '{path}' failed: {exc}") from exc
+            finally:
+                try:
+                    new_conn.disconnect()
+                except Exception:
+                    pass
+            if not created:
+                raise ToolError(
+                    f"Creating a {provider} database at '{path}' failed: the provider "
+                    "reported failure (see server log for detail)."
+                )
+            return _to_json({"connection": connection, "provider": provider, "created": True, "path": path})
+
+        if not name:
+            raise ToolError(
+                f"{provider} database creation needs a 'name' (for Pinecone, the index name; "
+                "for other server-backed providers, the database/collection name to create)."
+            )
+        if vector_size is None:
+            raise ToolError(
+                f"{provider} database creation needs 'vector_size' (the vector dimension "
+                "for the new database/index/collection)."
+            )
+        try:
+            ok = conn.create_collection(name, vector_size, distance)
+        except NotImplementedError as exc:
+            raise ToolError(f"Provider '{provider}' does not support database creation through a connection.") from exc
+        except Exception as exc:
+            raise ToolError(f"Create database failed on '{connection}' ({name}): {exc}") from exc
+        if not ok:
+            raise ToolError(
+                f"Create database failed on '{connection}' ({name}): the provider reported "
+                "failure or does not support this operation (see server log for detail)."
+            )
+        return _to_json(
+            {
+                "connection": connection,
+                "provider": provider,
+                "created": True,
+                "name": name,
+                "vector_size": vector_size,
+                "distance": distance,
             }
         )
 
@@ -430,6 +861,201 @@ def create_server(
                 f"Add failed on '{connection}/{collection}': the provider reported failure (see server log for detail)."
             )
         return _to_json({"connection": connection, "collection": collection, "added": len(documents)})
+
+    @mcp.tool()
+    def vi_ingest_files(
+        connection: str,
+        collection: str,
+        paths: list[str],
+        recursive: bool = True,
+        include: list[str] | None = None,
+        exclude: list[str] | None = None,
+        chunk_chars: int = 1000,
+        overwrite: bool = False,
+        git_tracked_only: bool = False,
+        batch_size: int = 50,
+    ) -> str:
+        """Ingest files from disk into a collection, embedded server-side. Blocked in read-only mode.
+
+        The server reads the files itself — contents never pass
+        through the model — and adds them through the same embed
+        path as ``vi_add_items``. ``paths`` may mix files and
+        directories; directories expand recursively unless
+        ``recursive`` is false. ``include``/``exclude`` are fnmatch
+        patterns matched against file name and full path;
+        ``exclude`` wins. With ``git_tracked_only``, directories
+        expand via ``git ls-files`` instead of the filesystem walk
+        (explicitly listed files are always included).
+
+        PDF, DOCX, HTML, and XML files are text-extracted like
+        the GUI ingestion service (pypdf / python-docx / tag
+        stripping, reused directly); extraction failures are
+        reported per file. Other files decode as UTF-8; binary
+        and empty files are skipped and counted. Files are
+        chunked like the GUI
+        ingestion service: split on blank lines, hard-split long
+        paragraphs, at most ``chunk_chars`` characters per chunk
+        (default 1000). ``chunk_chars=0`` disables chunking: one
+        document per file, truncated to 6000 characters. Ids use
+        the GUI scheme ``<md5>-<chunk_index>``, so re-ingesting
+        the same file version reuses the same ids; metadata
+        mirrors the GUI fields (``file_path``, ``filename``,
+        ``format``, ``file_hash``, ``parent_id``, ``chunk_index``,
+        ``chunk_total``, counts, ``ingested_at``).
+
+        Re-ingesting is idempotent by default: a file whose chunks
+        already exist complete (same hash) is skipped and counted
+        as ``skipped_duplicate``. Partial leftovers and stale
+        versions of the same path are cleaned up before re-adding.
+        ``overwrite=True`` re-adds even complete files. If a batch
+        write fails, the current batch's chunks are cleaned up so
+        a retry starts clean.
+
+        The result reports counts only — never file contents.
+        Anything readable in an ingested file, secrets included,
+        lands in the database; keep sensitive files out with
+        ``exclude``. Blocked in read-only mode.
+        """
+        registry.require_writable("vi_ingest_files")
+        if not paths:
+            raise ToolError("vi_ingest_files needs at least one path.")
+        conn = registry.get(connection)
+        include = list(include or [])
+        exclude = list(exclude or [])
+        batch = max(1, min(int(batch_size), 200))
+
+        failures: list[dict[str, str]] = []
+        candidates = _expand_ingest_paths(paths, recursive, git_tracked_only, failures)
+
+        added = 0
+        files_ingested = 0
+        skipped_binary = 0
+        skipped_empty = 0
+        skipped_excluded = 0
+        skipped_duplicate = 0
+        truncated = 0
+        docs: list[str] = []
+        metas: list[dict] = []
+        ids: list[str] = []
+        pending_ids: list[str] = []
+
+        def _flush() -> None:
+            nonlocal added, docs, metas, ids, pending_ids
+            if not docs:
+                return
+
+            def _cleanup_pending() -> None:
+                _delete_ingest_ids(conn, collection, pending_ids)
+                pending_ids.clear()
+
+            try:
+                ok = conn.add_items(collection, docs, metas, ids, None)
+            except Exception as exc:
+                _cleanup_pending()
+                message = _embedding_error_message(exc)
+                detail = message if message is not None else f"Add failed: {exc}"
+                raise ToolError(
+                    f"Ingest failed on '{connection}/{collection}' after {added} document(s): {detail}"
+                ) from exc
+            if not ok:
+                _cleanup_pending()
+                raise ToolError(
+                    f"Ingest failed on '{connection}/{collection}' after {added} document(s): "
+                    "the provider reported failure (see server log for detail)."
+                )
+            added += len(docs)
+            docs, metas, ids = [], [], []
+            pending_ids.clear()
+
+        for path in candidates:
+            if include and not _ingest_pattern_matches(path, include):
+                skipped_excluded += 1
+                continue
+            if exclude and _ingest_pattern_matches(path, exclude):
+                skipped_excluded += 1
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                failures.append({"path": str(path), "error": str(exc)[:200]})
+                continue
+            page_count: int | None = None
+            if path.suffix.lower() in {".pdf", ".docx", ".html", ".xml"}:
+                try:
+                    text, page_count = _extract_text(str(path))
+                except Exception as exc:
+                    failures.append({"path": str(path), "error": f"extraction failed: {exc}"[:200]})
+                    continue
+            else:
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    skipped_binary += 1
+                    continue
+                if "\0" in text[:8192]:
+                    skipped_binary += 1
+                    continue
+            if not text.strip():
+                skipped_empty += 1
+                continue
+            file_hash = hashlib.md5(raw).hexdigest()
+            stripped = text.strip()
+            if chunk_chars and chunk_chars > 0:
+                parts = _chunk_ingest_text(text, chunk_chars)
+            else:
+                parts = [text[:_INGEST_SINGLE_DOC_CHARS]]
+                if len(text) > _INGEST_SINGLE_DOC_CHARS:
+                    truncated += 1
+            # Dedup (GUI semantics, plus stale-path cleanup): skip
+            # complete duplicates by direct id lookup; otherwise clear
+            # this hash's partial chunks and any older version stored
+            # for the same path, then re-add.
+            candidate_ids = [f"{file_hash}-{index}" for index in range(len(parts))]
+            matched_count, present_ids = _existing_ingest_ids(conn, collection, candidate_ids)
+            if matched_count >= len(parts) and not overwrite:
+                skipped_duplicate += 1
+                continue
+            _delete_ingest_ids(conn, collection, present_ids)
+            _delete_ingest_by_file_path(conn, collection, str(path))
+            common_meta: dict[str, Any] = {
+                "file_path": str(path),
+                "filename": path.name,
+                "file_hash": file_hash,
+                "format": path.suffix.lstrip(".").lower(),
+                "file_type": "document",
+                "ingested_at": datetime.now(UTC).isoformat(),
+                "char_count": len(stripped),
+                "word_count": len(stripped.split()),
+                "chunk_total": len(parts),
+                "parent_id": file_hash,
+            }
+            if page_count is not None:
+                common_meta["page_count"] = page_count
+            for index, part in enumerate(parts):
+                docs.append(part)
+                ids.append(f"{file_hash}-{index}")
+                metas.append({**common_meta, "chunk_index": index})
+                pending_ids.append(f"{file_hash}-{index}")
+            files_ingested += 1
+            if len(docs) >= batch:
+                _flush()
+        _flush()
+
+        return _to_json(
+            {
+                "connection": connection,
+                "collection": collection,
+                "added": added,
+                "files": files_ingested,
+                "skipped_binary": skipped_binary,
+                "skipped_empty": skipped_empty,
+                "skipped_excluded": skipped_excluded,
+                "skipped_duplicate": skipped_duplicate,
+                "truncated": truncated,
+                "failed": failures[:_INGEST_MAX_FAILED_REPORTED],
+                "failed_count": len(failures),
+            }
+        )
 
     @mcp.tool()
     def vi_update_items(

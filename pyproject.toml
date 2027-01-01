@@ -76,7 +76,7 @@ documents = ["pypdf>=4.0.0", "python-docx>=1.1.0"]
 llm = ["llama-cpp-python>=0.3.0"]
 # fastembed is in the mcp extra so a bare MCP install can embed text
 # out of the box (it is the default embedding model, ONNX, no torch).
-mcp = ["mcp>=2.0", "fastembed>=0.7.4"]
+mcp = ["mcp>=2.0", "fastembed>=0.7.4", "pypdf>=4.0.0", "python-docx>=1.1.0"]
 
 recommended = [
     "chromadb>=1.5.9",
@@ -148,7 +148,9 @@ llm = ["llama-cpp-python>=0.3.0"]
 # MCP server (headless; no Qt required)
 # fastembed is included so a bare MCP install can embed text out of
 # the box (it is the default embedding model, ONNX, no torch).
-mcp = ["mcp>=2.0", "fastembed>=0.7.4"]
+# pypdf/python-docx power vi_ingest_files text extraction for
+# PDF/DOCX files (same _extract_text the GUI ingestion uses).
+mcp = ["mcp>=2.0", "fastembed>=0.7.4", "pypdf>=4.0.0", "python-docx>=1.1.0"]
 
 # Convenience bundles
 recommended = [
