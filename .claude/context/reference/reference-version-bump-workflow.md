@@ -50,6 +50,30 @@ git add pyproject.toml src/vector_inspector/__init__.py docs/RELEASE_REASON.md
 git commit -m "chore: bump version to X.Y.Z and update release notes"
 ```
 
+## Version surfaces beyond the three files (learned at 0.9.0)
+
+The three files above are the ones a bump *edits*. The 0.9.0 bump found
+version strings living in places this checklist never named:
+
+- `src/vector_inspector/mcp/server.py` and `src/vector_inspector/mcp/cli.py`
+  hardcoded `"0.8.4"` (server info version, CLI `--version`). As of 0.9.0
+  both read the package `__version__` — the CLI reads it as text from
+  `__init__.py` to preserve its no-import-before-parse rule — so they need
+  no bump edits. If a hardcoded version string ever appears again, it
+  belongs on the edit list above.
+- `bumpver.toml`'s `current_version` sat stale at 0.8.2 through two
+  releases. Keep it in sync at bump time; its file patterns only cover
+  `pyproject.toml` and `__init__.py`, never `RELEASE_REASON.md`.
+- Tests can pin the literal version (a CLI test asserted `"0.8.4"`).
+  Version assertions should compare against `__version__`.
+
+**Verification step:** after bumping, grep the whole tree for the old
+version string — including hidden directories (`rg --hidden "0\.8\.4"`) —
+and run the CLI `--version`. Remaining hits should be history only
+(past CHANGELOG entries); anything live is drift. Note that plain `rg`
+skips hidden dirs like `.claude/` by default, which is how this very
+checklist hid from a keyword search.
+
 ## What Happens on Merge to Master
 
 When a PR with version changes merges to `master`:
