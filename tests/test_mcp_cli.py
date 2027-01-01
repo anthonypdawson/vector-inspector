@@ -53,10 +53,12 @@ def fake_server(monkeypatch, tmp_path):
 
 
 def test_version_flag_exits_zero(capsys):
+    from vector_inspector import __version__
+
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["--version"])
     assert excinfo.value.code == 0
-    assert "0.8.4" in capsys.readouterr().out
+    assert __version__ in capsys.readouterr().out
 
 
 def test_invalid_log_level_rejected_by_argparse():

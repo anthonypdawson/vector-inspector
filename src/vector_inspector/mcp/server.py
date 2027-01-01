@@ -40,6 +40,7 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from vector_inspector import __version__
 from vector_inspector.core.connections import get_connection_class
 from vector_inspector.core.connections.base_connection import VectorDBConnection
 from vector_inspector.core.provider_factory import ProviderFactory
@@ -449,7 +450,7 @@ def create_server(
             "(ChromaDB, Qdrant, Pinecone, LanceDB, pgvector, Weaviate, "
             "Milvus) through one tool surface."
         ),
-        version="0.8.4",
+        version=__version__,
     )
 
     @mcp.tool()

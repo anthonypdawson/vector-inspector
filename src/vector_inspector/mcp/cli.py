@@ -9,7 +9,9 @@ module never ``print()``s while serving (logging goes to stderr).
 import argparse
 import logging
 import os
+import re
 import sys
+from pathlib import Path
 
 # ONNX Runtime telemetry is ON by default (1.29+) and POSTs trace
 # events — including a persistent device ID — to Microsoft's 1DS
@@ -23,6 +25,34 @@ import sys
 os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
 GITHUB_URL = "https://github.com/anthonypdawson/vector-inspector"
+
+
+def _package_version() -> str:
+    """Version string for ``--version``, without importing the package.
+
+    Argument parsing happens before any ``vector_inspector`` import (see
+    the module docstring), so read ``__version__`` out of the package
+    ``__init__`` as text — the same trick ``scripts/build_installer.py``
+    uses — and fall back to the installed distribution metadata. This
+    replaces a hardcoded version string that drifted on every release.
+    """
+    init_file = Path(__file__).resolve().parent.parent / "__init__.py"
+    try:
+        match = re.search(
+            r'^__version__\s*=\s*["\']([^"\']+)["\']',
+            init_file.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        if match:
+            return match.group(1)
+    except OSError:
+        pass
+    try:
+        from importlib.metadata import version
+
+        return version("vector-inspector")
+    except Exception:
+        return "unknown"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -80,7 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 0.8.4",
+        version=f"%(prog)s {_package_version()}",
     )
     return parser
 
