@@ -11,7 +11,6 @@ Qt-free venv run these with ``pytest --noconftest``.
 
 import asyncio
 import hashlib
-import importlib.util
 import json
 
 import pytest
@@ -257,61 +256,10 @@ def test_search_needs_exactly_one_query_form(mcp_server):
     )
 
 
-# Text search via the default model (sentence-transformers
-# `all-MiniLM-L6-v2`). A fresh 384-dim collection per connection,
-# documents added with NO embeddings — the add path and the search
-# path both have to resolve the model. Chroma ranks the fox document
-# first; LanceDB stores zero vectors for text-only adds (it never
-# computes embeddings in add_items), so only add + search completing
-# is asserted there.
-TEXT_DOCS = [
-    "The quick brown fox jumps over the lazy dog.",
-    "Vector databases store embeddings for similarity search.",
-    "Bananas grow in warm climates.",
-]
-TEXT_IDS = ["text-fox", "text-vectors", "text-bananas"]
+# Real-model text search (the default sentence-transformers model,
+# end to end) lives in tests/integration/test_mcp_text_search_real_model.py.
+# Unit tests must not require a model download.
 TEXT_DIM = 384
-
-
-def _seed_text_collection(mcp_server, connection, collection="textdocs"):
-    call_json(
-        mcp_server,
-        "vi_create_collection",
-        {"connection": connection, "collection": collection, "vector_size": TEXT_DIM},
-    )
-    call_json(
-        mcp_server,
-        "vi_add_items",
-        {
-            "connection": connection,
-            "collection": collection,
-            "documents": TEXT_DOCS,
-            "ids": TEXT_IDS,
-        },
-    )
-
-
-@pytest.mark.parametrize("connection", ["chroma", "lance"])
-def test_search_text_uses_default_model(mcp_server, connection):
-    if importlib.util.find_spec("sentence_transformers") is None:
-        pytest.skip("sentence-transformers not installed; default text search not exercised")
-    _seed_text_collection(mcp_server, connection)
-    payload = call_json(
-        mcp_server,
-        "vi_search",
-        {
-            "connection": connection,
-            "collection": "textdocs",
-            "query_texts": ["fox"],
-            "n_results": 2,
-        },
-    )
-    assert payload["results"]["ids"], "text search returned no ids"
-    if connection == "chroma":
-        # Real embeddings: the fox document must rank first.
-        assert _first_id(payload) == "text-fox"
-    # LanceDB: text-only add stores zero vectors, so ranking is
-    # meaningless (all distances tie); completing is the assertion.
 
 
 def test_search_text_without_embedding_model_errors_clearly(mcp_server, monkeypatch):
@@ -1024,8 +972,32 @@ def test_create_database_server_backed_via_create_semantics(tmp_path):
 # --- vi_ingest_files ----------------------------------------------------------
 
 
+def _fake_text_vector(text, dim=384):
+    """Deterministic stand-in embedding: same text, same vector."""
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return [digest[i % len(digest)] / 255.0 for i in range(dim)]
+
+
+@pytest.fixture
+def _fake_lance_embeddings(monkeypatch):
+    """Patch LanceDB's compute seam with deterministic fake vectors.
+
+    The ingest tests exercise chunking, dedup, and extraction plumbing;
+    as unit tests they must not need the real embedding model (real
+    models belong to tests/integration). Mirrors the patched-seam
+    approach in tests/test_mcp_server_errors.py.
+    """
+    from vector_inspector.core.connections.lancedb_connection import LanceDBConnection
+
+    def fake(self, collection_name, documents, profile_name_override=None):
+        return [_fake_text_vector(doc) for doc in documents]
+
+    monkeypatch.setattr(LanceDBConnection, "compute_embeddings_for_documents", fake)
+
+
 def _ingest_server(tmp_path, collection="docs"):
-    # 384 dims: ingest embeds server-side with the default model.
+    # 384 dims: ingest embeds server-side (faked in these unit tests via
+    # the _fake_lance_embeddings fixture; the real model is integration).
     configs = parse_connection_specs([f"lance@lancedb?path={tmp_path / 'db'}"])
     server = create_server(configs)
     call_json(
@@ -1048,7 +1020,7 @@ def _ingest_tree(tmp_path):
     return root
 
 
-def test_ingest_directory_skips_binary_empty_and_git(tmp_path):
+def test_ingest_directory_skips_binary_empty_and_git(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path)
     root = _ingest_tree(tmp_path)
     text, err, is_error = call(
@@ -1078,7 +1050,7 @@ def test_ingest_directory_skips_binary_empty_and_git(tmp_path):
     assert "file_path" in items_json
 
 
-def test_ingest_include_exclude_patterns(tmp_path):
+def test_ingest_include_exclude_patterns(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path, collection="docs2")
     root = tmp_path / "tree"
     root.mkdir()
@@ -1100,7 +1072,7 @@ def test_ingest_include_exclude_patterns(tmp_path):
     assert payload["skipped_excluded"] == 2
 
 
-def test_ingest_chunking(tmp_path):
+def test_ingest_chunking(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path, collection="docs3")
     long_file = tmp_path / "long.txt"
     long_file.write_text("0123456789" * 5, encoding="utf-8")
@@ -1125,7 +1097,7 @@ def test_ingest_chunking(tmp_path):
     assert "0123456789" in json.dumps(got["items"])
 
 
-def test_ingest_chunks_paragraphs_by_default(tmp_path):
+def test_ingest_chunks_paragraphs_by_default(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path, collection="docs5")
     para_file = tmp_path / "paras.txt"
     para_file.write_text("first para text\n\nsecond para text", encoding="utf-8")
@@ -1154,7 +1126,7 @@ def test_ingest_chunks_paragraphs_by_default(tmp_path):
     assert '"chunk_total": 2' in items_json
 
 
-def test_ingest_dedup_skips_complete_and_overwrite_readds(tmp_path):
+def test_ingest_dedup_skips_complete_and_overwrite_readds(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path, collection="docs6")
     target = tmp_path / "a.txt"
     target.write_text("hello dedup world", encoding="utf-8")
@@ -1176,7 +1148,7 @@ def test_ingest_dedup_skips_complete_and_overwrite_readds(tmp_path):
     assert info["count"] == 1
 
 
-def test_ingest_edited_file_replaces_stale_chunks(tmp_path):
+def test_ingest_edited_file_replaces_stale_chunks(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path, collection="docs7")
     target = tmp_path / "changing.txt"
     target.write_text("version one text", encoding="utf-8")
@@ -1203,7 +1175,7 @@ def test_ingest_edited_file_replaces_stale_chunks(tmp_path):
     assert "version one" not in json.dumps(old["items"])
 
 
-def test_ingest_html_extraction(tmp_path):
+def test_ingest_html_extraction(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path, collection="docs8")
     page = tmp_path / "page.html"
     page.write_text("<p>hello <b>extracted</b> world</p>", encoding="utf-8")
@@ -1224,7 +1196,7 @@ def test_ingest_html_extraction(tmp_path):
     assert "<p>" not in items_json
 
 
-def test_ingest_docx_extraction(tmp_path):
+def test_ingest_docx_extraction(tmp_path, _fake_lance_embeddings):
     docx = pytest.importorskip("docx")
     server = _ingest_server(tmp_path, collection="docs9")
     target = tmp_path / "note.docx"
@@ -1246,7 +1218,7 @@ def test_ingest_docx_extraction(tmp_path):
     assert "docx hello world" in json.dumps(got["items"])
 
 
-def test_ingest_git_tracked_only(tmp_path):
+def test_ingest_git_tracked_only(tmp_path, _fake_lance_embeddings):
     import subprocess
 
     server = _ingest_server(tmp_path, collection="docs4")
@@ -1270,7 +1242,7 @@ def test_ingest_git_tracked_only(tmp_path):
     assert payload["files"] == 1
 
 
-def test_ingest_missing_path_reported_not_fatal(tmp_path):
+def test_ingest_missing_path_reported_not_fatal(tmp_path, _fake_lance_embeddings):
     server = _ingest_server(tmp_path)
     present = tmp_path / "present.txt"
     present.write_text("here", encoding="utf-8")
