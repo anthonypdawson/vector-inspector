@@ -758,7 +758,7 @@ def test_create_connection_persist_keychain_failure_saves_nothing(tmp_path, monk
         "vector_inspector.mcp.server.write_keychain_credentials",
         lambda profile_id, credentials: False,
     )
-    server, profiles_path, mcp_path = _mcp_server(tmp_path, [])
+    server, _profiles_path, mcp_path = _mcp_server(tmp_path, [])
     err = call_error(
         server,
         "vi_create_connection",
