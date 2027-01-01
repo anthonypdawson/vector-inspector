@@ -5,6 +5,22 @@ All notable changes to Vector Viewer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2027-01-01
+
+### Added
+- **Universal vector DB MCP server**: MCP clients (Claude Code, Cursor, Codex) can inspect, search, and manage vector databases through the same connections the GUI uses
+- **MCP write tools**: `vi_create_connection`, `vi_create_database`, and `vi_ingest` let an agent stand up a connection, create a database, and load data into it without touching the GUI
+- **GUI profile reading**: the MCP server reads the GUI's saved profiles, so existing connections are available with no pairing step
+- The MCP server is included in the `all` bundles
+- Comprehensive MCP failure-path tests and embedding-on-add tests for LanceDB and Milvus
+
+### Changed
+- Default embedding model is the sentence-transformer (FastEmbed was tried as the default during the MCP spike and reverted)
+- The MCP server and CLI report the package `__version__` instead of hardcoded version strings, and `bumpver.toml` is back in sync with the release line
+
+### Fixed
+- Embeddings are now computed on text-only add for LanceDB and Milvus (previously a silent gap)
+
 ## [0.8.4] - 2026-06-21
 
 ### Fixed
